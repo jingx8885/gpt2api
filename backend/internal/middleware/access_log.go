@@ -17,6 +17,12 @@ func AccessLog() gin.HandlerFunc {
 
 		latency := time.Since(start)
 		l := logger.FromCtx(c.Request.Context())
+		if IsProbePath(c.Request.URL.Path) {
+			l = logger.Health()
+			if traceID := c.GetString(HeaderRequestID); traceID != "" {
+				l = l.With(zap.String("trace_id", traceID))
+			}
+		}
 
 		fields := []zap.Field{
 			zap.String("method", c.Request.Method),
@@ -43,5 +49,15 @@ func AccessLog() gin.HandlerFunc {
 		default:
 			l.Info("http", fields...)
 		}
+	}
+}
+
+// IsProbePath reports whether an HTTP request is a health/readiness probe.
+func IsProbePath(path string) bool {
+	switch path {
+	case "/healthz", "/readyz", "/v1/health":
+		return true
+	default:
+		return false
 	}
 }

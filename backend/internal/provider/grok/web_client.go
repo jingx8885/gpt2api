@@ -568,6 +568,7 @@ func (c *WebClient) prepareVideoRef(ctx context.Context, token, ref string) (upl
 
 func (c *WebClient) chatPayload(message, modelCode string) map[string]any {
 	upstreamModel := UpstreamForChatModel(modelCode)
+	temporary := envBool("KLEIN_GROK_CHAT_TEMPORARY", true)
 	return map[string]any{
 		"deviceEnvInfo":               map[string]any{"darkModeEnabled": false, "devicePixelRatio": 2, "screenHeight": 1329, "screenWidth": 2056, "viewportHeight": 1083, "viewportWidth": 2056},
 		"disableMemory":               true,
@@ -591,7 +592,7 @@ func (c *WebClient) chatPayload(message, modelCode string) map[string]any {
 		"returnImageBytes":            false,
 		"returnRawGrokInXaiRequest":   false,
 		"sendFinalMetadata":           true,
-		"temporary":                   true,
+		"temporary":                   temporary,
 		"toolOverrides":               map[string]any{"webSearch": false, "xSearch": false, "x_keyword_search": false},
 		"enable420":                   upstreamModel == "grok-420",
 	}

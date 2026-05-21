@@ -178,6 +178,26 @@ func (p *AccountPool) MarkTransientFailed(ctx context.Context, accountID uint64,
 	}
 }
 
+// MarkTransientCooldown records a provider-path failure and briefly cools down
+// the account without increasing error_count or disabling it.
+func (p *AccountPool) MarkTransientCooldown(ctx context.Context, accountID uint64, reason string, cooldown time.Duration) {
+	if accountID == 0 {
+		return
+	}
+	fields := map[string]any{
+		"last_error": truncate(reason, 240),
+	}
+	if cooldown > 0 {
+		fields["cooldown_until"] = time.Now().UTC().Add(cooldown)
+	}
+	if err := p.repo.Update(ctx, accountID, fields); err != nil {
+		logger.FromCtx(ctx).Warn("account.mark_transient_cooldown", zap.Uint64("id", accountID), zap.Error(err))
+	}
+	if cooldown > 0 {
+		p.invalidate(accountIDProvider(p, accountID))
+	}
+}
+
 // Release 释放账号占用。
 func (p *AccountPool) Release(accountID uint64) {
 	if accountID == 0 {

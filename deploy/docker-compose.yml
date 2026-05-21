@@ -12,10 +12,18 @@ x-common-env: &common-env
   KLEIN_JWT_SECRET: ${KLEIN_JWT_SECRET}
   KLEIN_JWT_REFRESH_SECRET: ${KLEIN_JWT_REFRESH_SECRET}
   KLEIN_AES_KEY: ${KLEIN_AES_KEY}
+  KLEIN_PROVIDER_GPT: ${KLEIN_PROVIDER_GPT:-mock}
+  KLEIN_PROVIDER_GROK: ${KLEIN_PROVIDER_GROK:-mock}
+  KLEIN_GPT_BASE_URL: ${KLEIN_GPT_BASE_URL:-https://api.openai.com}
+  KLEIN_GROK_BASE_URL: ${KLEIN_GROK_BASE_URL:-https://grok.com}
+  KLEIN_GROK_CHAT_TEMPORARY: ${KLEIN_GROK_CHAT_TEMPORARY:-true}
   KLEIN_OPENAI_BASE: ${KLEIN_OPENAI_BASE:-https://api.openai.com}
   KLEIN_GROK_BASE: ${KLEIN_GROK_BASE:-https://api.x.ai}
   KLEIN_CORS_ORIGINS: ${KLEIN_CORS_ORIGINS}
-  KLEIN_LOG_DIR: /app/logs
+  KLEIN_LOG_DIR: ${KLEIN_LOG_DIR:-/app/logs}
+  KLEIN_GPT_WEB_RESPONSE_DUMP: ${KLEIN_GPT_WEB_RESPONSE_DUMP:-on}
+  KLEIN_GPT_WEB_RESPONSE_LOG_DIR: ${KLEIN_GPT_WEB_RESPONSE_LOG_DIR:-}
+  KLEIN_STORAGE_ROOT: ${KLEIN_STORAGE_ROOT:-/app/storage/public}
   TZ: Asia/Shanghai
 
 services:
@@ -76,7 +84,8 @@ services:
       KLEIN_NODE_ID: 1
     expose: ["17180"]
     volumes:
-      - klein-logs:/app/logs
+      - ${KLEIN_LOG_HOST_DIR:-../log/backend}:${KLEIN_LOG_DIR:-/app/logs}
+      - ${KLEIN_STORAGE_HOST_DIR:-../storage}:/app/storage
     depends_on:
       mysql:  { condition: service_healthy }
       redis:  { condition: service_healthy }
@@ -99,7 +108,8 @@ services:
       KLEIN_NODE_ID: 2
     expose: ["17188"]
     volumes:
-      - klein-logs:/app/logs
+      - ${KLEIN_LOG_HOST_DIR:-../log/backend}:${KLEIN_LOG_DIR:-/app/logs}
+      - ${KLEIN_STORAGE_HOST_DIR:-../storage}:/app/storage
     depends_on:
       mysql:  { condition: service_healthy }
       redis:  { condition: service_healthy }
@@ -118,7 +128,8 @@ services:
       KLEIN_NODE_ID: 3
     expose: ["17200"]
     volumes:
-      - klein-logs:/app/logs
+      - ${KLEIN_LOG_HOST_DIR:-../log/backend}:${KLEIN_LOG_DIR:-/app/logs}
+      - ${KLEIN_STORAGE_HOST_DIR:-../storage}:/app/storage
     depends_on:
       mysql:  { condition: service_healthy }
       redis:  { condition: service_healthy }
@@ -136,7 +147,8 @@ services:
       <<: *common-env
       KLEIN_NODE_ID: 4
     volumes:
-      - klein-logs:/app/logs
+      - ${KLEIN_LOG_HOST_DIR:-../log/backend}:${KLEIN_LOG_DIR:-/app/logs}
+      - ${KLEIN_STORAGE_HOST_DIR:-../storage}:/app/storage
     depends_on:
       mysql:  { condition: service_healthy }
       redis:  { condition: service_healthy }
@@ -177,13 +189,12 @@ services:
     volumes:
       - ./nginx:/etc/nginx/conf.d:ro
       - ./certs:/etc/nginx/certs:ro
-      - klein-logs:/var/log/nginx
+      - ${KLEIN_NGINX_LOG_HOST_DIR:-../log/nginx}:/var/log/nginx
     networks: [klein]
 
 volumes:
   klein-mysql-data:
   klein-redis-data:
-  klein-logs:
 
 networks:
   klein:

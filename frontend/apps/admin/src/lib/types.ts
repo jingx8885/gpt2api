@@ -524,5 +524,7 @@ export interface SystemSettings {
   'oauth.openai_client_id'?: string;
   /** OpenAI OAuth Token Endpoint */
   'oauth.openai_token_url'?: string;
+  /** ChatGPT Web 生图链路出站协议 */
+  'gpt.web.http_version'?: 'http2' | 'http1' | string;
   [key: string]: unknown;
 }

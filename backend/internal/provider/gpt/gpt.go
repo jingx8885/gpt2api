@@ -17,8 +17,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -27,6 +30,7 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -268,7 +272,7 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 	ratio := webRatioFromSize(size, strParam(req.Params, "ratio", strParam(req.Params, "aspect_ratio", "1:1")))
 	prompt := webImagePromptV2(req.Prompt, ratio, size)
 	webModel := webImageModelSlug(req)
-	client, err := p.httpClient(req.ProxyURL)
+	client, err := p.webHTTPClient(req.ProxyURL, req.WebHTTPVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -280,16 +284,19 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 		Meta: map[string]any{
 			"route":     "chatgpt_web",
 			"model":     webModel,
+			"http":      webHTTPVersion(req.WebHTTPVersion),
+			"proxy":     strings.TrimSpace(req.ProxyURL) != "",
 			"ratio":     ratio,
 			"count":     count,
 			"ref_count": len(req.RefAssets),
 		},
 	})
-	if err := p.webBootstrap(ctx, client, base, fp); err != nil {
-		logUpstream(ctx, req, provider.UpstreamLogEntry{Provider: "gpt", Stage: "web.bootstrap", Method: "GET", URL: base + "/", Error: err.Error()})
+	bootstrapLog, err := p.webBootstrap(ctx, client, base, fp, req)
+	logUpstream(ctx, req, bootstrapLog)
+	if err != nil {
 		return nil, err
 	}
-	reqs, err := p.webRequirements(ctx, client, base, fp, req.Credential)
+	reqs, err := p.webRequirements(ctx, req, client, base, fp, req.Credential)
 	if err != nil {
 		logUpstream(ctx, req, provider.UpstreamLogEntry{Provider: "gpt", Stage: "web.requirements", Method: "POST", URL: base + "/backend-api/sentinel/chat-requirements", Error: err.Error()})
 		return nil, err
@@ -303,7 +310,7 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 	})
 	refs := make([]webUploadMeta, 0, len(req.RefAssets))
 	for i, ref := range req.RefAssets {
-		meta, err := p.webUploadImage(ctx, client, base, fp, req.Credential, strings.TrimSpace(ref), fmt.Sprintf("image_%d.png", i+1))
+		meta, err := p.webUploadImage(ctx, req, client, base, fp, req.Credential, strings.TrimSpace(ref), fmt.Sprintf("image_%d.png", i+1))
 		if err != nil {
 			logUpstream(ctx, req, provider.UpstreamLogEntry{Provider: "gpt", Stage: "web.upload", Method: "POST", URL: base + "/backend-api/files", Error: err.Error(), Meta: map[string]any{"ref_index": i + 1}})
 			return nil, err
@@ -328,15 +335,24 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 	assets := make([]provider.Asset, 0, count)
 	lastDiag := ""
 	for i := 0; i < count && len(assets) < count; i++ {
-		conduit, err := p.webPrepareImageConversation(ctx, client, base, fp, req.Credential, reqs, prompt, webModel, refs)
+		conduit, err := p.webPrepareImageConversation(ctx, req, client, base, fp, req.Credential, reqs, prompt, webModel, refs)
 		if err != nil {
 			logUpstream(ctx, req, provider.UpstreamLogEntry{Provider: "gpt", Stage: "web.prepare", Method: "POST", URL: base + "/backend-api/f/conversation/prepare", Error: err.Error()})
 			return nil, err
 		}
 		logUpstream(ctx, req, provider.UpstreamLogEntry{Provider: "gpt", Stage: "web.prepare", Method: "POST", URL: base + "/backend-api/f/conversation/prepare", Meta: map[string]any{"has_conduit": conduit != ""}})
-		conversationID, fileIDs, sedimentIDs, directURLs, lastText, err := p.webStartImageGeneration(ctx, client, base, fp, req.Credential, reqs, conduit, prompt, webModel, refs)
+		conversationID, fileIDs, sedimentIDs, directURLs, lastText, err := p.webStartImageGeneration(ctx, req, client, base, fp, req.Credential, reqs, conduit, prompt, webModel, refs)
 		if err != nil {
+			if rejection, ok := asWebImageRejectionError(err); ok {
+				logWebImageRejection(ctx, req, http.MethodPost, base+"/backend-api/f/conversation", rejection, nil)
+				return nil, err
+			}
 			logUpstream(ctx, req, provider.UpstreamLogEntry{Provider: "gpt", Stage: "web.conversation", Method: "POST", URL: base + "/backend-api/f/conversation", Error: err.Error()})
+			return nil, err
+		}
+		if rejection, ok := detectChatGPTImageRejectionText(lastText); ok {
+			err := newWebImageRejectionError(conversationID, rejection)
+			logWebImageRejection(ctx, req, http.MethodPost, base+"/backend-api/f/conversation", err, nil)
 			return nil, err
 		}
 		fileIDs, sedimentIDs, directURLs = filterWebGeneratedAssetIDs(fileIDs, sedimentIDs, directURLs, refs)
@@ -358,17 +374,28 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 		pollCount := 0
 		for {
 			if conversationID != "" {
-				pollFileIDs, pollSedimentIDs, pollURLs, _ := p.webConversationImageIDs(ctx, client, base, fp, req.Credential, conversationID, refs)
+				pollFileIDs, pollSedimentIDs, pollURLs, pollErr := p.webConversationImageIDs(ctx, req, client, base, fp, req.Credential, conversationID, refs)
 				pollCount++
+				if pollErr != nil {
+					if rejection, ok := asWebImageRejectionError(pollErr); ok {
+						logWebImageRejection(ctx, req, http.MethodGet, base+"/backend-api/conversation/"+conversationID, rejection, map[string]any{
+							"poll_count":   pollCount,
+							"file_ids":     len(fileIDs),
+							"sediment_ids": len(sedimentIDs),
+							"direct_urls":  len(directURLs),
+						})
+						return nil, pollErr
+					}
+				}
 				addUniqueString(&fileIDs, pollFileIDs...)
 				addUniqueString(&sedimentIDs, pollSedimentIDs...)
 				addUniqueString(&directURLs, pollURLs...)
 				if pollCount == 1 || pollCount%6 == 0 {
-					libFileIDs, _ := p.webLibraryImageIDs(ctx, client, base, fp, req.Credential, conversationID, refs)
+					libFileIDs, _ := p.webLibraryImageIDs(ctx, req, client, base, fp, req.Credential, conversationID, refs)
 					addUniqueString(&fileIDs, libFileIDs...)
 				}
 			}
-			urls = p.webResolveImageURLs(ctx, client, base, fp, req.Credential, conversationID, fileIDs, sedimentIDs, refs)
+			urls = p.webResolveImageURLs(ctx, req, client, base, fp, req.Credential, conversationID, fileIDs, sedimentIDs, refs)
 			addUniqueWebAssetURLs(&urls, directURLs...)
 			if pollCount == 1 || pollCount%12 == 0 {
 				logUpstream(ctx, req, provider.UpstreamLogEntry{
@@ -387,7 +414,7 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 				})
 			}
 			for _, u := range urls {
-				dataURL, mime, err := p.webDownloadAsDataURL(ctx, client, base, fp, req.Credential, u)
+				dataURL, mime, err := p.webDownloadAsDataURL(ctx, req, client, base, fp, req.Credential, u)
 				if err != nil {
 					errText := fmt.Sprintf("%s: %v", sanitizeDiagURL(u), err)
 					before := len(downloadErrs)
@@ -774,10 +801,20 @@ func newWebFP() webFP {
 	}
 }
 
-func (p *Provider) webBootstrap(ctx context.Context, client *http.Client, base string, fp webFP) error {
+func (p *Provider) webBootstrap(ctx context.Context, client *http.Client, base string, fp webFP, req *provider.Request) (provider.UpstreamLogEntry, error) {
+	start := time.Now()
+	entry := provider.UpstreamLogEntry{
+		Provider: "gpt",
+		Stage:    "web.bootstrap",
+		Method:   "GET",
+		URL:      base + "/",
+		Meta:     webBootstrapMeta(req, nil, false),
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/", nil)
 	if err != nil {
-		return err
+		entry.DurationMs = time.Since(start).Milliseconds()
+		entry.Error = err.Error()
+		return entry, err
 	}
 	for k, v := range webBaseHeaders(fp, "", "") {
 		httpReq.Header.Set(k, v)
@@ -785,18 +822,36 @@ func (p *Provider) webBootstrap(ctx context.Context, client *http.Client, base s
 	httpReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("gpt image2 web bootstrap: %w", err)
+		entry.DurationMs = time.Since(start).Milliseconds()
+		entry.Error = fmt.Sprintf("gpt image2 web bootstrap: %v", err)
+		return entry, fmt.Errorf("gpt image2 web bootstrap: %w", err)
 	}
 	defer resp.Body.Close()
+	entry.StatusCode = resp.StatusCode
+	entry.DurationMs = time.Since(start).Milliseconds()
 	if resp.StatusCode >= 400 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 320))
-		return fmt.Errorf("gpt image2 web bootstrap %d: %s", resp.StatusCode, string(raw))
+		raw, _ := io.ReadAll(resp.Body)
+		challenge := isChatGPTWebChallengeResponse(resp.StatusCode, resp.Header, raw)
+		entry.Meta = webBootstrapMeta(req, resp, challenge)
+		addResponseDumpMeta(entry.Meta, dumpChatGPTWebResponse(ctx, req, "web.bootstrap", http.MethodGet, base+"/", resp, raw, true))
+		entry.ResponseExcerpt = safeChatGPTWebResponseExcerpt(raw, 640)
+		if challenge {
+			err := fmt.Errorf("%s: web.bootstrap HTTP %d", provider.ErrorCodeChatGPTWebChallenge, resp.StatusCode)
+			entry.Error = err.Error()
+			return entry, err
+		}
+		err := fmt.Errorf("gpt image2 web bootstrap HTTP %d: %s", resp.StatusCode, snippet(raw, 320))
+		entry.Error = err.Error()
+		return entry, err
 	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 512*1024))
-	return nil
+	raw, _ := io.ReadAll(resp.Body)
+	entry.Meta = webBootstrapMeta(req, resp, false)
+	addResponseDumpMeta(entry.Meta, dumpChatGPTWebResponse(ctx, req, "web.bootstrap", http.MethodGet, base+"/", resp, raw, true))
+	entry.ResponseExcerpt = safeChatGPTWebResponseExcerpt(raw, 12000)
+	return entry, nil
 }
 
-func (p *Provider) webRequirements(ctx context.Context, client *http.Client, base string, fp webFP, token string) (webRequirement, error) {
+func (p *Provider) webRequirements(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token string) (webRequirement, error) {
 	path := "/backend-api/sentinel/chat-requirements"
 	body := map[string]string{"p": buildLegacyRequirementsToken(fp.UserAgent)}
 	payload, _ := json.Marshal(body)
@@ -814,6 +869,7 @@ func (p *Provider) webRequirements(ctx context.Context, client *http.Client, bas
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
+	logChatGPTWebResponse(ctx, req, "web.requirements.response", http.MethodPost, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
 		return webRequirement{}, fmt.Errorf("gpt image2 web requirements %d: %s", resp.StatusCode, snippet(raw, 320))
 	}
@@ -845,7 +901,7 @@ func (p *Provider) webRequirements(ctx context.Context, client *http.Client, bas
 	return webRequirement{Token: out.Token, ProofToken: proof, SOToken: out.SOToken}, nil
 }
 
-func (p *Provider) webPrepareImageConversation(ctx context.Context, client *http.Client, base string, fp webFP, token string, reqs webRequirement, prompt, modelSlug string, refs []webUploadMeta) (string, error) {
+func (p *Provider) webPrepareImageConversation(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token string, reqs webRequirement, prompt, modelSlug string, refs []webUploadMeta) (string, error) {
 	path := "/backend-api/f/conversation/prepare"
 	body := map[string]any{
 		"action":                 "next",
@@ -877,6 +933,7 @@ func (p *Provider) webPrepareImageConversation(ctx context.Context, client *http
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
+	logChatGPTWebResponse(ctx, req, "web.prepare.response", http.MethodPost, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("gpt image2 web prepare %d: %s", resp.StatusCode, snippet(raw, 320))
 	}
@@ -892,7 +949,7 @@ func (p *Provider) webPrepareImageConversation(ctx context.Context, client *http
 	return out.ConduitToken, nil
 }
 
-func (p *Provider) webStartImageGeneration(ctx context.Context, client *http.Client, base string, fp webFP, token string, reqs webRequirement, conduit, prompt, modelSlug string, refs []webUploadMeta) (string, []string, []string, []string, string, error) {
+func (p *Provider) webStartImageGeneration(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token string, reqs webRequirement, conduit, prompt, modelSlug string, refs []webUploadMeta) (string, []string, []string, []string, string, error) {
 	path := "/backend-api/f/conversation"
 	content, metadata := webImageMessageContent(prompt, refs)
 	messageID := uuid.NewString()
@@ -937,11 +994,12 @@ func (p *Provider) webStartImageGeneration(ctx context.Context, client *http.Cli
 		return "", nil, nil, nil, "", fmt.Errorf("gpt image2 web conversation: %w", err)
 	}
 	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	logChatGPTWebResponse(ctx, req, "web.conversation.response", http.MethodPost, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
-		raw, _ := io.ReadAll(resp.Body)
 		return "", nil, nil, nil, "", fmt.Errorf("gpt image2 web conversation %d: %s", resp.StatusCode, snippet(raw, 320))
 	}
-	conversationID, fileIDs, sedimentIDs, directURLs, lastText, err := parseWebImageSSE(resp.Body)
+	conversationID, fileIDs, sedimentIDs, directURLs, lastText, err := parseWebImageSSE(bytes.NewReader(raw))
 	if err != nil {
 		return "", nil, nil, nil, "", err
 	}
@@ -1001,7 +1059,10 @@ func (p *Provider) webPollImageResults(ctx context.Context, client *http.Client,
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		fileIDs, sedimentIDs, directURLs, err := p.webConversationImageIDs(ctx, client, base, fp, token, conversationID, refs)
+		fileIDs, sedimentIDs, directURLs, err := p.webConversationImageIDs(ctx, nil, client, base, fp, token, conversationID, refs)
+		if _, ok := asWebImageRejectionError(err); ok {
+			return nil, nil, nil, err
+		}
 		if err == nil && (len(fileIDs) > 0 || len(sedimentIDs) > 0 || len(directURLs) > 0) {
 			return fileIDs, sedimentIDs, directURLs, nil
 		}
@@ -1011,7 +1072,7 @@ func (p *Provider) webPollImageResults(ctx context.Context, client *http.Client,
 	return nil, nil, nil, lastErr
 }
 
-func (p *Provider) webConversationImageIDs(ctx context.Context, client *http.Client, base string, fp webFP, token, conversationID string, refs []webUploadMeta) ([]string, []string, []string, error) {
+func (p *Provider) webConversationImageIDs(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token, conversationID string, refs []webUploadMeta) ([]string, []string, []string, error) {
 	path := "/backend-api/conversation/" + conversationID
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
 	if err != nil {
@@ -1027,8 +1088,12 @@ func (p *Provider) webConversationImageIDs(ctx context.Context, client *http.Cli
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
+	logChatGPTWebResponse(ctx, req, "web.poll.response", http.MethodGet, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
 		return nil, nil, nil, fmt.Errorf("gpt image2 web poll %d: %s", resp.StatusCode, snippet(raw, 240))
+	}
+	if rejection, ok := detectChatGPTImageRejectionRaw(raw); ok {
+		return nil, nil, nil, newWebImageRejectionError(conversationID, rejection)
 	}
 	fileIDs, sedimentIDs := extractWebImageToolIDs(raw)
 	_, _, _, directURLs := extractWebImageIDs(string(raw))
@@ -1036,7 +1101,7 @@ func (p *Provider) webConversationImageIDs(ctx context.Context, client *http.Cli
 	return fileIDs, sedimentIDs, directURLs, nil
 }
 
-func (p *Provider) webLibraryImageIDs(ctx context.Context, client *http.Client, base string, fp webFP, token, conversationID string, refs []webUploadMeta) ([]string, error) {
+func (p *Provider) webLibraryImageIDs(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token, conversationID string, refs []webUploadMeta) ([]string, error) {
 	path := "/backend-api/files/library"
 	body := map[string]any{"limit": 20, "cursor": nil}
 	payload, _ := json.Marshal(body)
@@ -1055,6 +1120,7 @@ func (p *Provider) webLibraryImageIDs(ctx context.Context, client *http.Client, 
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
+	logChatGPTWebResponse(ctx, req, "web.library.response", http.MethodPost, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("gpt image2 web library %d: %s", resp.StatusCode, snippet(raw, 240))
 	}
@@ -1091,7 +1157,7 @@ func (p *Provider) webLibraryImageIDs(ctx context.Context, client *http.Client, 
 	return ids, nil
 }
 
-func (p *Provider) webResolveImageURLs(ctx context.Context, client *http.Client, base string, fp webFP, token, conversationID string, fileIDs, sedimentIDs []string, refs []webUploadMeta) []string {
+func (p *Provider) webResolveImageURLs(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token, conversationID string, fileIDs, sedimentIDs []string, refs []webUploadMeta) []string {
 	var out []string
 	seen := map[string]bool{}
 	exclude := map[string]bool{}
@@ -1112,7 +1178,7 @@ func (p *Provider) webResolveImageURLs(ctx context.Context, client *http.Client,
 		if conversationID != "" {
 			path += "?conversation_id=" + url.QueryEscape(conversationID) + "&inline=false"
 		}
-		if u := p.webDownloadURL(ctx, client, base, fp, token, path); u != "" {
+		if u := p.webDownloadURL(ctx, req, client, base, fp, token, path); u != "" {
 			out = append(out, u)
 		}
 	}
@@ -1124,7 +1190,7 @@ func (p *Provider) webResolveImageURLs(ctx context.Context, client *http.Client,
 			continue
 		}
 		seen["sed:"+id] = true
-		if u := p.webDownloadURL(ctx, client, base, fp, token, "/backend-api/conversation/"+conversationID+"/attachment/"+id+"/download"); u != "" {
+		if u := p.webDownloadURL(ctx, req, client, base, fp, token, "/backend-api/conversation/"+conversationID+"/attachment/"+id+"/download"); u != "" {
 			out = append(out, u)
 		}
 	}
@@ -1156,7 +1222,7 @@ func filterWebGeneratedAssetIDs(fileIDs, sedimentIDs, directURLs []string, refs 
 	return filter(fileIDs), filter(sedimentIDs), filter(directURLs)
 }
 
-func (p *Provider) webDownloadURL(ctx context.Context, client *http.Client, base string, fp webFP, token, path string) string {
+func (p *Provider) webDownloadURL(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token, path string) string {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
 	if err != nil {
 		return ""
@@ -1171,6 +1237,7 @@ func (p *Provider) webDownloadURL(ctx context.Context, client *http.Client, base
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
+	logChatGPTWebResponse(ctx, req, "web.asset_url.response", http.MethodGet, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
 		return ""
 	}
@@ -1186,7 +1253,7 @@ func (p *Provider) webDownloadURL(ctx context.Context, client *http.Client, base
 	return ""
 }
 
-func (p *Provider) webDownloadAsDataURL(ctx context.Context, client *http.Client, base string, fp webFP, token, rawURL string) (string, string, error) {
+func (p *Provider) webDownloadAsDataURL(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token, rawURL string) (string, string, error) {
 	downloadURL := rawURL
 	if strings.HasPrefix(downloadURL, "/") {
 		downloadURL = strings.TrimRight(base, "/") + downloadURL
@@ -1214,6 +1281,7 @@ func (p *Provider) webDownloadAsDataURL(ctx context.Context, client *http.Client
 	if err != nil {
 		return "", "", err
 	}
+	logChatGPTWebBinaryResponse(ctx, req, "web.download.response", http.MethodGet, sanitizeDiagURL(downloadURL), resp, data)
 	if resp.StatusCode >= 400 {
 		return "", "", fmt.Errorf("download image %d: %s", resp.StatusCode, snippet(data, 160))
 	}
@@ -1230,7 +1298,7 @@ func (p *Provider) webDownloadAsDataURL(ctx context.Context, client *http.Client
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), mime, nil
 }
 
-func (p *Provider) webUploadImage(ctx context.Context, client *http.Client, base string, fp webFP, token, ref, name string) (webUploadMeta, error) {
+func (p *Provider) webUploadImage(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token, ref, name string) (webUploadMeta, error) {
 	data, mime, err := readRefImage(ctx, client, ref)
 	if err != nil {
 		return webUploadMeta{}, err
@@ -1257,6 +1325,7 @@ func (p *Provider) webUploadImage(ctx context.Context, client *http.Client, base
 	}
 	raw, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	logChatGPTWebResponse(ctx, req, "web.upload_meta.response", http.MethodPost, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
 		return webUploadMeta{}, fmt.Errorf("gpt image2 web upload meta %d: %s", resp.StatusCode, snippet(raw, 240))
 	}
@@ -1286,6 +1355,7 @@ func (p *Provider) webUploadImage(ctx context.Context, client *http.Client, base
 	}
 	raw, _ = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	logChatGPTWebResponse(ctx, req, "web.upload_blob.response", http.MethodPut, sanitizeDiagURL(meta.UploadURL), resp, raw)
 	if resp.StatusCode >= 400 {
 		return webUploadMeta{}, fmt.Errorf("gpt image2 web upload blob %d: %s", resp.StatusCode, snippet(raw, 240))
 	}
@@ -1304,17 +1374,18 @@ func (p *Provider) webUploadImage(ctx context.Context, client *http.Client, base
 	}
 	raw, _ = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	logChatGPTWebResponse(ctx, req, "web.upload_confirm.response", http.MethodPost, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
 		return webUploadMeta{}, fmt.Errorf("gpt image2 web upload confirm %d: %s", resp.StatusCode, snippet(raw, 240))
 	}
-	libraryFileID, err := p.webProcessUploadStream(ctx, client, base, fp, token, meta.FileID, name)
+	libraryFileID, err := p.webProcessUploadStream(ctx, req, client, base, fp, token, meta.FileID, name)
 	if err != nil {
 		return webUploadMeta{}, err
 	}
 	return webUploadMeta{FileID: meta.FileID, LibraryFileID: libraryFileID, FileName: name, FileSize: len(data), Mime: mime, Width: width, Height: height}, nil
 }
 
-func (p *Provider) webProcessUploadStream(ctx context.Context, client *http.Client, base string, fp webFP, token, fileID, fileName string) (string, error) {
+func (p *Provider) webProcessUploadStream(ctx context.Context, req *provider.Request, client *http.Client, base string, fp webFP, token, fileID, fileName string) (string, error) {
 	path := "/backend-api/files/process_upload_stream"
 	body := map[string]any{
 		"file_id":                  fileID,
@@ -1344,6 +1415,7 @@ func (p *Provider) webProcessUploadStream(ctx context.Context, client *http.Clie
 	if err != nil {
 		return "", err
 	}
+	logChatGPTWebResponse(ctx, req, "web.process_upload.response", http.MethodPost, base+path, resp, raw)
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("gpt image2 web process upload %d: %s", resp.StatusCode, snippet(raw, 240))
 	}
@@ -1395,6 +1467,84 @@ func (p *Provider) httpClient(proxyURL string) (*http.Client, error) {
 		Mode:     outbound.ModeUTLS,
 		Profile:  outbound.ProfileChrome,
 	})
+}
+
+func (p *Provider) webHTTPClient(proxyURL, httpVersion string) (*http.Client, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, err
+	}
+	client, err := outbound.NewClient(outbound.Options{
+		ProxyURL:    proxyURL,
+		Timeout:     defaultTimeout,
+		Mode:        outbound.ModeUTLS,
+		Profile:     outbound.ProfileChrome,
+		HTTPVersion: webHTTPVersion(httpVersion),
+	})
+	if err != nil {
+		return nil, err
+	}
+	client.Jar = jar
+	return client, nil
+}
+
+func webHTTPVersion(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case outbound.HTTPVersion1:
+		return outbound.HTTPVersion1
+	default:
+		return outbound.HTTPVersion2
+	}
+}
+
+func webBootstrapMeta(req *provider.Request, resp *http.Response, challenge bool) map[string]any {
+	meta := map[string]any{
+		"route":     "chatgpt_web",
+		"challenge": challenge,
+	}
+	if req != nil {
+		meta["http"] = webHTTPVersion(req.WebHTTPVersion)
+		meta["proxy"] = strings.TrimSpace(req.ProxyURL) != ""
+		if req.Account != nil {
+			meta["account_id"] = req.Account.ID
+		}
+	}
+	if resp != nil {
+		meta["response_proto"] = resp.Proto
+		addHeaderMeta(meta, resp.Header, "cf_mitigated", "Cf-Mitigated")
+		addHeaderMeta(meta, resp.Header, "cf_ray", "Cf-Ray")
+		addHeaderMeta(meta, resp.Header, "server", "Server")
+		addHeaderMeta(meta, resp.Header, "content_type", "Content-Type")
+		addHeaderMeta(meta, resp.Header, "location", "Location")
+	}
+	if challenge {
+		meta["category"] = provider.ErrorCodeChatGPTWebChallenge
+	}
+	return meta
+}
+
+func addHeaderMeta(meta map[string]any, h http.Header, key, headerName string) {
+	if meta == nil || h == nil {
+		return
+	}
+	if v := strings.TrimSpace(h.Get(headerName)); v != "" {
+		meta[key] = v
+	}
+}
+
+func isChatGPTWebChallengeResponse(statusCode int, h http.Header, body []byte) bool {
+	if strings.EqualFold(strings.TrimSpace(h.Get("Cf-Mitigated")), "challenge") {
+		return true
+	}
+	text := strings.ToLower(string(body))
+	if strings.Contains(text, "just a moment") ||
+		strings.Contains(text, "cf-mitigated") ||
+		strings.Contains(text, "cf_chl") ||
+		strings.Contains(text, "challenge-platform") ||
+		strings.Contains(text, "cloudflare") {
+		return true
+	}
+	return statusCode == http.StatusForbidden
 }
 
 func firstStringParam(p map[string]any, keys ...string) string {
@@ -1759,8 +1909,9 @@ func parseWebImageSSE(r io.Reader) (string, []string, []string, []string, string
 	conversationID := ""
 	lastText := ""
 	var fileIDs, sedimentIDs, directURLs []string
+	var rejectErr error
 	flush := func() {
-		if len(dataLines) == 0 {
+		if len(dataLines) == 0 || rejectErr != nil {
 			return
 		}
 		data := strings.TrimSpace(strings.Join(dataLines, "\n"))
@@ -1772,6 +1923,13 @@ func parseWebImageSSE(r io.Reader) (string, []string, []string, []string, string
 		if cid != "" && conversationID == "" {
 			conversationID = cid
 		}
+		if rejection, ok := detectChatGPTImageRejectionRaw([]byte(data)); ok {
+			if lastText == "" {
+				lastText = rejection.Excerpt
+			}
+			rejectErr = newWebImageRejectionError(conversationID, rejection)
+			return
+		}
 		if toolFileIDs, toolSedimentIDs := extractWebImageToolIDs([]byte(data)); len(toolFileIDs) > 0 || len(toolSedimentIDs) > 0 {
 			addUniqueString(&fileIDs, toolFileIDs...)
 			addUniqueString(&sedimentIDs, toolSedimentIDs...)
@@ -1779,6 +1937,10 @@ func parseWebImageSSE(r io.Reader) (string, []string, []string, []string, string
 		addUniqueWebAssetURLs(&directURLs, extractWebImageDirectURLs(data)...)
 		if text := extractWebAssistantText(data); text != "" {
 			lastText = text
+			if rejection, ok := detectChatGPTImageRejectionText(text); ok {
+				rejectErr = newWebImageRejectionError(conversationID, rejection)
+				return
+			}
 		}
 
 		var ev responseCompletedEvent
@@ -1843,13 +2005,21 @@ func parseWebImageSSE(r io.Reader) (string, []string, []string, []string, string
 		line := scanner.Text()
 		if line == "" {
 			flush()
+			if rejectErr != nil {
+				break
+			}
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
 			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		}
 	}
-	flush()
+	if rejectErr == nil {
+		flush()
+	}
+	if rejectErr != nil {
+		return conversationID, fileIDs, sedimentIDs, directURLs, lastText, rejectErr
+	}
 	if err := scanner.Err(); err != nil {
 		return "", nil, nil, nil, "", fmt.Errorf("gpt image2 web stream read: %w", err)
 	}
@@ -1991,13 +2161,221 @@ func extractWebAssistantText(payload string) string {
 	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
 		return ""
 	}
-	return findFirstStringByKey(ev, "parts")
+	if text := findFirstWebMessageText(ev, "assistant"); text != "" {
+		return text
+	}
+	return findFirstWebMessageText(ev, "tool")
+}
+
+type webImageRejection struct {
+	Category string
+	Excerpt  string
+}
+
+type webImageRejectionError struct {
+	ConversationID string
+	Category       string
+	Excerpt        string
+}
+
+func (e *webImageRejectionError) Error() string {
+	if e == nil {
+		return provider.ErrorCodeChatGPTWebContentPolicy
+	}
+	code := e.Code()
+	category := strings.TrimSpace(e.Category)
+	if category == "" {
+		category = "content_policy"
+	}
+	if strings.TrimSpace(e.Excerpt) == "" {
+		return fmt.Sprintf("%s: %s", code, category)
+	}
+	return fmt.Sprintf("%s: %s: %s", code, category, e.Excerpt)
+}
+
+func (e *webImageRejectionError) Code() string {
+	if e != nil && e.Category == "image_limit" {
+		return provider.ErrorCodeChatGPTWebImageLimit
+	}
+	return provider.ErrorCodeChatGPTWebContentPolicy
+}
+
+func newWebImageRejectionError(conversationID string, rejection webImageRejection) *webImageRejectionError {
+	category := strings.TrimSpace(rejection.Category)
+	if category == "" {
+		category = "content_policy"
+	}
+	return &webImageRejectionError{
+		ConversationID: strings.TrimSpace(conversationID),
+		Category:       category,
+		Excerpt:        strings.TrimSpace(rejection.Excerpt),
+	}
+}
+
+func asWebImageRejectionError(err error) (*webImageRejectionError, bool) {
+	var target *webImageRejectionError
+	if errors.As(err, &target) && target != nil {
+		return target, true
+	}
+	return nil, false
+}
+
+func detectChatGPTImageRejectionRaw(raw []byte) (webImageRejection, bool) {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return detectChatGPTImageRejectionText(string(raw))
+	}
+	if rejection, ok := detectChatGPTImageRejectionInAssistant(v); ok {
+		return rejection, true
+	}
+	if !webJSONHasRole(v, "user") {
+		return detectChatGPTImageRejectionInAnyString(v)
+	}
+	return webImageRejection{}, false
+}
+
+func detectChatGPTImageRejectionInAssistant(v any) (webImageRejection, bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		if msg, ok := asWebMessageMap(t); ok {
+			role := webMessageRole(msg)
+			if role == "assistant" || role == "tool" {
+				if rejection, ok := detectChatGPTImageRejectionInAnyString(msg["content"]); ok {
+					return rejection, true
+				}
+			}
+		}
+		for _, val := range t {
+			if rejection, ok := detectChatGPTImageRejectionInAssistant(val); ok {
+				return rejection, true
+			}
+		}
+	case []any:
+		for _, val := range t {
+			if rejection, ok := detectChatGPTImageRejectionInAssistant(val); ok {
+				return rejection, true
+			}
+		}
+	}
+	return webImageRejection{}, false
+}
+
+func detectChatGPTImageRejectionInAnyString(v any) (webImageRejection, bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, val := range t {
+			if rejection, ok := detectChatGPTImageRejectionInAnyString(val); ok {
+				return rejection, true
+			}
+		}
+	case []any:
+		for _, val := range t {
+			if rejection, ok := detectChatGPTImageRejectionInAnyString(val); ok {
+				return rejection, true
+			}
+		}
+	case string:
+		return detectChatGPTImageRejectionText(t)
+	}
+	return webImageRejection{}, false
+}
+
+func detectChatGPTImageRejectionText(text string) (webImageRejection, bool) {
+	excerpt := strings.TrimSpace(strings.Join(strings.Fields(text), " "))
+	if excerpt == "" {
+		return webImageRejection{}, false
+	}
+	lower := strings.ToLower(excerpt)
+	lower = strings.ReplaceAll(lower, "’", "'")
+	lower = strings.ReplaceAll(lower, "‘", "'")
+	lower = strings.ReplaceAll(lower, "can’t", "can't")
+
+	imageLimit := (strings.Contains(lower, "free plan limit") && strings.Contains(lower, "image generation")) ||
+		strings.Contains(lower, "image generation requests") && strings.Contains(lower, "limit resets") ||
+		strings.Contains(lower, "you can create more images when the limit resets")
+	if imageLimit {
+		return webImageRejection{Category: "image_limit", Excerpt: snippet([]byte(excerpt), 220)}, true
+	}
+
+	chinesePolicy := strings.Contains(excerpt, "内容政策") ||
+		strings.Contains(excerpt, "生成的图片可能违反") ||
+		strings.Contains(excerpt, "请重试或修改提示语")
+	englishPolicy := strings.Contains(lower, "content policy") ||
+		strings.Contains(lower, "violates our policy") ||
+		strings.Contains(lower, "violate our policy") ||
+		strings.Contains(lower, "violates our policies")
+	englishRefusal := strings.Contains(lower, "can't help create") ||
+		strings.Contains(lower, "cannot help create") ||
+		strings.Contains(lower, "i can't generate") ||
+		strings.Contains(lower, "i cannot generate") ||
+		strings.Contains(lower, "i'm sorry, i can't")
+	if chinesePolicy || englishPolicy || englishRefusal {
+		return webImageRejection{Category: "content_policy", Excerpt: snippet([]byte(excerpt), 220)}, true
+	}
+	return webImageRejection{}, false
+}
+
+func webJSONHasRole(v any, role string) bool {
+	want := strings.ToLower(strings.TrimSpace(role))
+	switch t := v.(type) {
+	case map[string]any:
+		if msg, ok := asWebMessageMap(t); ok && webMessageRole(msg) == want {
+			return true
+		}
+		for _, val := range t {
+			if webJSONHasRole(val, want) {
+				return true
+			}
+		}
+	case []any:
+		for _, val := range t {
+			if webJSONHasRole(val, want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func webMessageRole(msg map[string]any) string {
+	author, _ := msg["author"].(map[string]any)
+	return strings.ToLower(strings.TrimSpace(fmt.Sprint(author["role"])))
+}
+
+func findFirstWebMessageText(v any, role string) string {
+	want := strings.ToLower(strings.TrimSpace(role))
+	switch t := v.(type) {
+	case map[string]any:
+		if msg, ok := asWebMessageMap(t); ok && webMessageRole(msg) == want {
+			if s := findFirstStringByKey(msg["content"], "parts"); s != "" {
+				return s
+			}
+			if s := findFirstStringByKey(msg["content"], "text"); s != "" {
+				return s
+			}
+		}
+		for _, val := range t {
+			if s := findFirstWebMessageText(val, want); s != "" {
+				return s
+			}
+		}
+	case []any:
+		for _, val := range t {
+			if s := findFirstWebMessageText(val, want); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func findFirstStringByKey(v any, key string) string {
 	switch t := v.(type) {
 	case map[string]any:
 		if val, ok := t[key]; ok {
+			if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
 			if arr, ok := val.([]any); ok {
 				for _, item := range arr {
 					if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
@@ -2085,6 +2463,167 @@ func sanitizeDiagURL(rawURL string) string {
 	return u.String()
 }
 
+var (
+	chatGPTWebSecretFieldRe = regexp.MustCompile(`(?i)("(?:(?:access|refresh|id|csrf|proof|so|oauth)_?token|token|cookie|set-cookie|authorization|download_url|upload_url|signed_url)"\s*:\s*")[^"]+(")`)
+	chatGPTWebBearerRe      = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]+`)
+	chatGPTWebSKRe          = regexp.MustCompile(`sk-[A-Za-z0-9_-]{16,}`)
+	chatGPTWebDataURLRe     = regexp.MustCompile(`data:[^;,]+;base64,[A-Za-z0-9+/=_-]+`)
+	chatGPTWebURLRe         = regexp.MustCompile(`https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
+)
+
+func logChatGPTWebResponse(ctx context.Context, req *provider.Request, stage, method, targetURL string, resp *http.Response, raw []byte) map[string]any {
+	meta := dumpChatGPTWebResponse(ctx, req, stage, method, targetURL, resp, raw, true)
+	entry := provider.UpstreamLogEntry{
+		Provider:        "gpt",
+		Stage:           stage,
+		Method:          method,
+		URL:             sanitizeDiagURL(targetURL),
+		ResponseExcerpt: safeChatGPTWebResponseExcerpt(raw, 12000),
+		Meta:            meta,
+	}
+	if resp != nil {
+		entry.StatusCode = resp.StatusCode
+	}
+	logUpstream(ctx, req, entry)
+	return meta
+}
+
+func logChatGPTWebBinaryResponse(ctx context.Context, req *provider.Request, stage, method, targetURL string, resp *http.Response, raw []byte) {
+	sum := sha256.Sum256(raw)
+	meta := map[string]any{
+		"response_bytes":  len(raw),
+		"response_sha256": hex.EncodeToString(sum[:]),
+		"binary_response": true,
+	}
+	if resp != nil {
+		addHeaderMeta(meta, resp.Header, "content_type", "Content-Type")
+	}
+	entry := provider.UpstreamLogEntry{
+		Provider: "gpt",
+		Stage:    stage,
+		Method:   method,
+		URL:      targetURL,
+		Meta:     meta,
+	}
+	if resp != nil {
+		entry.StatusCode = resp.StatusCode
+	}
+	logUpstream(ctx, req, entry)
+}
+
+func dumpChatGPTWebResponse(ctx context.Context, req *provider.Request, stage, method, targetURL string, resp *http.Response, raw []byte, writeBody bool) map[string]any {
+	sum := sha256.Sum256(raw)
+	meta := map[string]any{
+		"response_bytes":   len(raw),
+		"response_sha256":  hex.EncodeToString(sum[:]),
+		"response_excerpt": safeChatGPTWebResponseExcerpt(raw, 500),
+	}
+	if resp != nil {
+		addHeaderMeta(meta, resp.Header, "content_type", "Content-Type")
+	}
+	if !writeBody || strings.EqualFold(strings.TrimSpace(os.Getenv("KLEIN_GPT_WEB_RESPONSE_DUMP")), "off") {
+		return meta
+	}
+	root := chatGPTWebResponseLogRoot()
+	taskID := "no-task"
+	if req != nil && strings.TrimSpace(req.TaskID) != "" {
+		taskID = req.TaskID
+	}
+	dir := filepath.Join(root, safeChatGPTWebPathSegment(taskID))
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		meta["response_dump_error"] = err.Error()
+		return meta
+	}
+	ext := "txt"
+	if resp != nil {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(ct, "json") {
+			ext = "json"
+		} else if strings.Contains(ct, "event-stream") {
+			ext = "sse"
+		} else if strings.Contains(ct, "html") {
+			ext = "html"
+		}
+	}
+	name := fmt.Sprintf("%s_%s.%s", time.Now().UTC().Format("20060102T150405.000000000Z"), safeChatGPTWebPathSegment(stage), ext)
+	file := filepath.Join(dir, name)
+	body := []byte(redactChatGPTWebResponse(string(raw)))
+	header := fmt.Sprintf("stage=%s\nmethod=%s\nurl=%s\nstatus=%d\nbytes=%d\nsha256=%s\n\n", stage, method, sanitizeDiagURL(targetURL), statusCode(resp), len(raw), meta["response_sha256"])
+	if err := os.WriteFile(file, append([]byte(header), body...), 0644); err != nil {
+		meta["response_dump_error"] = err.Error()
+		return meta
+	}
+	meta["response_dump_file"] = file
+	return meta
+}
+
+func addResponseDumpMeta(dst map[string]any, src map[string]any) {
+	if dst == nil {
+		return
+	}
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+func statusCode(resp *http.Response) int {
+	if resp == nil {
+		return 0
+	}
+	return resp.StatusCode
+}
+
+func chatGPTWebResponseLogRoot() string {
+	if dir := strings.TrimSpace(os.Getenv("KLEIN_GPT_WEB_RESPONSE_LOG_DIR")); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("KLEIN_LOG_DIR")); dir != "" {
+		return filepath.Join(dir, "chatgpt-web")
+	}
+	return "/app/logs/chatgpt-web"
+}
+
+func safeChatGPTWebPathSegment(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "unknown"
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+		if b.Len() >= 120 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), "._-")
+	if out == "" {
+		return "unknown"
+	}
+	return out
+}
+
+func safeChatGPTWebResponseExcerpt(raw []byte, n int) string {
+	return snippet([]byte(redactChatGPTWebResponse(string(raw))), n)
+}
+
+func redactChatGPTWebResponse(s string) string {
+	s = chatGPTWebSecretFieldRe.ReplaceAllString(s, `${1}<redacted>${2}`)
+	s = chatGPTWebBearerRe.ReplaceAllString(s, "Bearer <redacted>")
+	s = chatGPTWebSKRe.ReplaceAllString(s, "sk-<redacted>")
+	s = chatGPTWebDataURLRe.ReplaceAllString(s, "data:<redacted>")
+	s = chatGPTWebURLRe.ReplaceAllStringFunc(s, func(rawURL string) string {
+		return sanitizeDiagURL(rawURL)
+	})
+	return s
+}
+
 func shouldUseWebDownloadHeaders(base, rawURL string) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -2111,6 +2650,31 @@ func logUpstream(ctx context.Context, req *provider.Request, entry provider.Upst
 		entry.Provider = "gpt"
 	}
 	req.UpstreamLog(ctx, entry)
+}
+
+func logWebImageRejection(ctx context.Context, req *provider.Request, method, targetURL string, rejection *webImageRejectionError, extra map[string]any) {
+	if rejection == nil {
+		return
+	}
+	meta := map[string]any{
+		"category":          rejection.Category,
+		"rejection_excerpt": rejection.Excerpt,
+	}
+	if rejection.ConversationID != "" {
+		meta["conversation_id"] = rejection.ConversationID
+	}
+	for k, v := range extra {
+		meta[k] = v
+	}
+	logUpstream(ctx, req, provider.UpstreamLogEntry{
+		Provider:        "gpt",
+		Stage:           "web.rejected",
+		Method:          method,
+		URL:             targetURL,
+		ResponseExcerpt: rejection.Excerpt,
+		Error:           rejection.Code(),
+		Meta:            meta,
+	})
 }
 
 func buildLegacyRequirementsToken(userAgent string) string {

@@ -60,6 +60,80 @@ func TestParseWebImageSSE(t *testing.T) {
 	}
 }
 
+func TestParseWebImageSSEReturnsContentPolicyRejection(t *testing.T) {
+	raw := strings.NewReader(strings.Join([]string{
+		`data: {"type":"server_ste_metadata","conversation_id":"conv_rejected","metadata":{"turn_use_case":"image"}}`,
+		"",
+		`data: {"message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["非常抱歉，生成的图片可能违反了我们的内容政策。如果你认为此判断有误，请重试或修改提示语。"]}}}`,
+		"",
+	}, "\n"))
+
+	_, _, _, _, _, err := parseWebImageSSE(raw)
+	if err == nil {
+		t.Fatal("parseWebImageSSE error = nil, want content policy rejection")
+	}
+	rejection, ok := asWebImageRejectionError(err)
+	if !ok {
+		t.Fatalf("parseWebImageSSE error = %v, want web image rejection", err)
+	}
+	if rejection.ConversationID != "conv_rejected" {
+		t.Fatalf("conversation id = %q, want conv_rejected", rejection.ConversationID)
+	}
+	if rejection.Category != "content_policy" {
+		t.Fatalf("category = %q, want content_policy", rejection.Category)
+	}
+	if !strings.Contains(rejection.Excerpt, "内容政策") {
+		t.Fatalf("excerpt = %q, want policy text", rejection.Excerpt)
+	}
+}
+
+func TestParseWebImageSSEReturnsImageLimitRejection(t *testing.T) {
+	raw := strings.NewReader(strings.Join([]string{
+		`data: {"type":"server_ste_metadata","conversation_id":"conv_limit","metadata":{"turn_use_case":"image"}}`,
+		"",
+		`data: {"message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["You've hit the free plan limit for image generation requests. You can create more images when the limit resets in 20 hours and 22 minutes."]}}}`,
+		"",
+	}, "\n"))
+
+	_, _, _, _, _, err := parseWebImageSSE(raw)
+	if err == nil {
+		t.Fatal("parseWebImageSSE error = nil, want image limit rejection")
+	}
+	rejection, ok := asWebImageRejectionError(err)
+	if !ok {
+		t.Fatalf("parseWebImageSSE error = %v, want web image rejection", err)
+	}
+	if rejection.ConversationID != "conv_limit" {
+		t.Fatalf("conversation id = %q, want conv_limit", rejection.ConversationID)
+	}
+	if rejection.Category != "image_limit" {
+		t.Fatalf("category = %q, want image_limit", rejection.Category)
+	}
+	if !strings.Contains(err.Error(), "chatgpt_web_image_limit") {
+		t.Fatalf("error = %q, want chatgpt_web_image_limit", err.Error())
+	}
+}
+
+func TestDetectChatGPTImageRejectionRawChecksAssistantText(t *testing.T) {
+	raw := []byte(`{
+		"mapping":{
+			"user_msg":{"message":{"author":{"role":"user"},"content":{"content_type":"text","parts":["解释一下 content policy"]}}},
+			"assistant_msg":{"message":{"author":{"role":"assistant"},"content":{"content_type":"text","parts":["I'm sorry, I can't generate that image because it may violate our content policy."]}}}
+		}
+	}`)
+
+	rejection, ok := detectChatGPTImageRejectionRaw(raw)
+	if !ok {
+		t.Fatal("detectChatGPTImageRejectionRaw() ok = false, want true")
+	}
+	if rejection.Category != "content_policy" {
+		t.Fatalf("category = %q, want content_policy", rejection.Category)
+	}
+	if !strings.Contains(strings.ToLower(rejection.Excerpt), "content policy") {
+		t.Fatalf("excerpt = %q, want content policy text", rejection.Excerpt)
+	}
+}
+
 func TestParseWebImageSSEIgnoresUploadedReferenceIDs(t *testing.T) {
 	raw := strings.NewReader(strings.Join([]string{
 		`data: {"conversation_id":"conv_ref","message":{"author":{"role":"user"},"content":{"content_type":"multimodal_text","parts":[{"asset_pointer":"file-service://file_reference12345"},"make it transparent"]}}}`,
@@ -149,5 +223,20 @@ func TestExtractWebImageDirectURLsIgnoresChatGPTStaticAssets(t *testing.T) {
 	urls := extractWebImageDirectURLs(raw)
 	if len(urls) != 1 || !strings.Contains(urls[0], "files.oaiusercontent.com") {
 		t.Fatalf("expected only generated asset URL, got %#v", urls)
+	}
+}
+
+func TestRedactChatGPTWebResponseKeepsUsefulURLPath(t *testing.T) {
+	raw := `{"upload_url":"https://blob.core.windows.net/container/input.png?sig=secret","url":"https://files.oaiusercontent.com/file-output.png?se=secret","authorization":"Bearer secret-token","image":"data:image/png;base64,ZmFrZQ=="}`
+
+	got := redactChatGPTWebResponse(raw)
+	if strings.Contains(got, "secret") || strings.Contains(got, "Bearer secret-token") || strings.Contains(got, "data:image/png") {
+		t.Fatalf("redacted response still contains sensitive data: %s", got)
+	}
+	if !strings.Contains(got, "https://files.oaiusercontent.com/file-output.png") {
+		t.Fatalf("redacted response should keep useful URL path, got %s", got)
+	}
+	if strings.Contains(got, "?se=") || strings.Contains(got, "?sig=") {
+		t.Fatalf("redacted response should remove signed query params, got %s", got)
 	}
 }

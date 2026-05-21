@@ -26,6 +26,7 @@ const (
 	SettingRetryTimeoutSeconds = "retry.timeout_seconds"
 	SettingCircuitFailures     = "tolerance.circuit_failures"
 	SettingCircuitCooldown     = "tolerance.circuit_cooldown_seconds"
+	SettingGPTWebHTTPVersion   = "gpt.web.http_version"
 	SettingGrokCFEnabled       = "grok.cf.enabled"
 	SettingGrokCFSolverURL     = "grok.cf.flaresolverr_url"
 	SettingGrokCFRefreshSec    = "grok.cf.refresh_interval_seconds"
@@ -257,6 +258,10 @@ func (s *SystemConfigService) CircuitCooldownSeconds(ctx context.Context) int64 
 	return v
 }
 
+func (s *SystemConfigService) GPTWebHTTPVersion(ctx context.Context) string {
+	return normalizeGPTWebHTTPVersion(s.GetString(ctx, SettingGPTWebHTTPVersion, "http2"))
+}
+
 func (s *SystemConfigService) GrokCFEnabled(ctx context.Context) bool {
 	return s.GetBool(ctx, SettingGrokCFEnabled, true)
 }
@@ -327,6 +332,15 @@ func (s *SystemConfigService) invalidate() {
 	s.mu.Lock()
 	s.loaded = time.Time{}
 	s.mu.Unlock()
+}
+
+func normalizeGPTWebHTTPVersion(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "http1":
+		return "http1"
+	default:
+		return "http2"
+	}
 }
 
 var _ = model.SystemConfig{} // 防止 import 被裁剪

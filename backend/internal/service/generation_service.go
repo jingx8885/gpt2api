@@ -36,11 +36,22 @@ import (
 )
 
 const codexOAuthClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+const generationResultURLMaxLen = 512
+const generationLogPromptMaxLen = 240
+
+type generationTaskRepo interface {
+	GetByIdem(ctx context.Context, userID uint64, idem string) (*model.GenerationTask, error)
+	Create(ctx context.Context, t *model.GenerationTask) error
+	SetFailed(ctx context.Context, taskID, reason string) error
+	SetRunning(ctx context.Context, taskID string, accountID uint64) error
+	SetSucceeded(ctx context.Context, taskID string, results []*model.GenerationResult) error
+	CreateUpstreamLog(ctx context.Context, log *model.GenerationUpstreamLog) error
+}
 
 // GenerationService 生成调度服务。
 type GenerationService struct {
 	db        *gorm.DB
-	repo      *repo.GenerationRepo
+	repo      generationTaskRepo
 	pool      *AccountPool
 	billing   *BillingService
 	providers map[string]provider.Provider // key: "gpt" / "grok"
@@ -144,6 +155,9 @@ func (s *GenerationService) Create(ctx context.Context, req CreateRequest) (*mod
 	if err := s.repo.Create(ctx, t); err != nil {
 		return nil, errcode.DBError.Wrap(err)
 	}
+	logger.FromCtx(ctx).Info("generation.task_created",
+		append(generationTaskBaseFields(t), generationTaskDetailFields(t, req.Params, req.RefAssets)...)...,
+	)
 
 	if cost > 0 {
 		if err := s.billing.PreDeduct(ctx, PreDeductReq{
@@ -165,7 +179,9 @@ func (s *GenerationService) Create(ctx context.Context, req CreateRequest) (*mod
 
 // runTask 后台执行：取池中账号 → 调 provider → 结算 / 退款。
 func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask) {
-	log := logger.L().With(zap.String("task", t.TaskID))
+	log := logger.L().With(
+		generationTaskBaseFields(t)...,
+	)
 
 	prov, ok := s.providers[t.Provider]
 	if !ok {
@@ -180,6 +196,7 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		_ = json.Unmarshal([]byte(*t.RefAssets), &refs)
 	}
 	refs = s.normalizeInputRefs(ctx, t, refs)
+	log.Info("generation.task_started", generationTaskDetailFields(t, params, refs)...)
 
 	timeout := 5 * time.Minute
 	if t.Kind == "video" {
@@ -217,6 +234,7 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		if err := s.repo.SetRunning(ctx, t.TaskID, acc.ID); err != nil {
 			log.Warn("set running failed", zap.Error(err))
 		}
+		log.Info("generation.account_selected", zap.Uint64("account_id", acc.ID), zap.Int("attempt", attempt))
 
 		provReq := &provider.Request{
 			TaskID:    t.TaskID,
@@ -228,6 +246,9 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 			RefAssets: refs,
 			Count:     t.Count,
 			Account:   acc,
+		}
+		if s.cfg != nil {
+			provReq.WebHTTPVersion = s.cfg.GPTWebHTTPVersion(ctx)
 		}
 		provReq.UpstreamLog = s.makeUpstreamLogger(t, acc)
 		if t.NegPrompt != nil {
@@ -269,17 +290,25 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		cancel()
 		if err == nil {
 			res = out
+			fields := []zap.Field{zap.Uint64("account_id", acc.ID), zap.Int("attempt", attempt), zap.Int("result_count", len(out.Assets)), zap.Duration("latency", out.Latency)}
+			fields = append(fields, providerAssetSummaryFields(out.Assets)...)
+			log.Info("generation.provider_succeeded", fields...)
 			break
 		}
 		lastErr = err
 		if isUsageLimitReachedError(err) {
 			s.markProviderQuotaLimited(ctx, acc, err.Error(), usageLimitResetAt(err))
+		} else if isChatGPTWebChallengeError(err) {
+			s.markProviderTransientCooldown(ctx, acc, err.Error(), providerCooldown(err))
+		} else if isChatGPTWebContentPolicyError(err) {
+			// Prompt-level upstream refusals should fail the task, not punish the account.
 		} else if isTransientProviderPathError(t.Provider, err) {
 			s.pool.MarkTransientFailed(ctx, acc.ID, err.Error())
 		} else {
 			cooldown := providerCooldown(err)
 			s.markProviderFailed(ctx, acc, err.Error(), cooldown)
 		}
+		log.Warn("generation.provider_failed", zap.Uint64("account_id", acc.ID), zap.Int("attempt", attempt), zap.Error(err))
 		releaseAcc(acc)
 		acc = nil
 		if attempt == maxAttempts || !retryableProviderError(err) {
@@ -331,10 +360,14 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		}
 		results = append(results, gr)
 	}
-	s.cacheResultAssets(ctx, t, acc, results)
+	if err := s.cacheResultAssets(ctx, t, acc, results); err != nil {
+		log.Warn("generation.cache_failed", zap.Uint64("account_id", acc.ID), zap.Int("result_count", len(results)), zap.Error(err))
+		s.failTask(ctx, t, "cache generation result: "+err.Error())
+		return
+	}
 
-	if err := s.repo.SetSucceeded(ctx, t.TaskID, results); err != nil {
-		log.Error("set succeeded failed", zap.Error(err))
+	if !s.persistTaskSuccess(ctx, log, t, acc, results) {
+		return
 	}
 	s.updateAccountUsageMeta(ctx, acc, t, len(results))
 	if t.CostPoints > 0 {
@@ -342,6 +375,21 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 			log.Error("settle failed", zap.Error(err))
 		}
 	}
+}
+
+func (s *GenerationService) persistTaskSuccess(ctx context.Context, log *zap.Logger, t *model.GenerationTask, acc *model.Account, results []*model.GenerationResult) bool {
+	if err := s.repo.SetSucceeded(ctx, t.TaskID, results); err != nil {
+		log.Error("set succeeded failed", zap.Uint64("account_id", accountID(acc)), zap.Int("result_count", len(results)), zap.Error(err))
+		s.failTask(ctx, t, "persist generation result: "+err.Error())
+		return false
+	}
+	log.Info("generation.task_succeeded",
+		append([]zap.Field{
+			zap.Uint64("account_id", accountID(acc)),
+			zap.Int("result_count", len(results)),
+		}, generationResultSummaryFields(results)...)...,
+	)
+	return true
 }
 
 func (s *GenerationService) makeUpstreamLogger(t *model.GenerationTask, acc *model.Account) provider.UpstreamLogger {
@@ -388,7 +436,380 @@ func (s *GenerationService) makeUpstreamLogger(t *model.GenerationTask, acc *mod
 		if err := s.repo.CreateUpstreamLog(ctx, row); err != nil {
 			logger.FromCtx(ctx).Warn("generation.upstream_log_failed", zap.String("task_id", t.TaskID), zap.String("stage", e.Stage), zap.Error(err))
 		}
+		fields := []zap.Field{
+			zap.String("task_id", t.TaskID),
+			zap.String("provider", row.Provider),
+			zap.String("model", t.ModelCode),
+			zap.String("stage", e.Stage),
+			zap.String("method", e.Method),
+			zap.Int("status_code", e.StatusCode),
+			zap.Int64("duration_ms", e.DurationMs),
+		}
+		if acc != nil {
+			fields = append(fields, zap.Uint64("account_id", acc.ID))
+		}
+		fields = append(fields, upstreamSummaryFields(e.Meta)...)
+		if e.Error != "" {
+			fields = append(fields, zap.String("error", truncate(e.Error, 500)))
+			logger.FromCtx(ctx).Warn("generation.upstream", fields...)
+			return
+		}
+		logger.FromCtx(ctx).Info("generation.upstream", fields...)
 	}
+}
+
+func upstreamSummaryFields(meta map[string]any) []zap.Field {
+	if len(meta) == 0 {
+		return nil
+	}
+	allowedStrings := map[string]struct{}{
+		"route": {}, "http": {}, "ratio": {}, "mime": {}, "server": {}, "cf_ray": {},
+		"content_type": {}, "response_proto": {},
+		"category": {}, "conversation_id": {}, "rejection_excerpt": {},
+		"response_dump_file": {}, "response_dump_error": {}, "response_sha256": {}, "response_excerpt": {},
+	}
+	allowedBools := map[string]struct{}{
+		"proxy": {}, "challenge": {}, "has_token": {}, "has_proof_token": {}, "has_so_token": {}, "has_conduit": {},
+		"binary_response": {},
+	}
+	allowedNumbers := map[string]struct{}{
+		"count": {}, "ref_count": {}, "poll_count": {}, "direct_urls": {}, "resolved_urls": {},
+		"asset_count": {}, "download_errors": {}, "file_ids": {}, "sediment_ids": {},
+		"response_bytes": {},
+	}
+	fields := make([]zap.Field, 0, len(meta))
+	for k, v := range meta {
+		if _, ok := allowedStrings[k]; ok {
+			if s, ok := v.(string); ok && s != "" {
+				limit := 160
+				if k == "response_dump_file" || k == "response_dump_error" {
+					limit = 500
+				}
+				if k == "response_excerpt" {
+					limit = 1000
+				}
+				fields = append(fields, zap.String(k, truncate(s, limit)))
+			}
+			continue
+		}
+		if _, ok := allowedBools[k]; ok {
+			if b, ok := v.(bool); ok {
+				fields = append(fields, zap.Bool(k, b))
+			}
+			continue
+		}
+		if _, ok := allowedNumbers[k]; ok {
+			if n, ok := summaryInt(v); ok {
+				fields = append(fields, zap.Int(k, n))
+			}
+		}
+	}
+	return fields
+}
+
+func summaryInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int8:
+		return int(x), true
+	case int16:
+		return int(x), true
+	case int32:
+		return int(x), true
+	case int64:
+		return int(x), true
+	case uint:
+		return int(x), true
+	case uint8:
+		return int(x), true
+	case uint16:
+		return int(x), true
+	case uint32:
+		return int(x), true
+	case uint64:
+		return int(x), true
+	case float64:
+		return int(x), true
+	case []string:
+		return len(x), true
+	case []any:
+		return len(x), true
+	default:
+		return 0, false
+	}
+}
+
+func accountID(acc *model.Account) uint64 {
+	if acc == nil {
+		return 0
+	}
+	return acc.ID
+}
+
+func generationTaskBaseFields(t *model.GenerationTask) []zap.Field {
+	if t == nil {
+		return nil
+	}
+	return []zap.Field{
+		zap.String("task_id", t.TaskID),
+		zap.String("provider", t.Provider),
+		zap.String("model", t.ModelCode),
+		zap.String("kind", t.Kind),
+	}
+}
+
+func generationTaskDetailFields(t *model.GenerationTask, params map[string]any, refs []string) []zap.Field {
+	if t == nil {
+		return nil
+	}
+	if params == nil && strings.TrimSpace(t.Params) != "" {
+		_ = json.Unmarshal([]byte(t.Params), &params)
+	}
+	if refs == nil && t.RefAssets != nil {
+		_ = json.Unmarshal([]byte(*t.RefAssets), &refs)
+	}
+	fields := []zap.Field{
+		zap.Uint64("user_id", t.UserID),
+		zap.String("mode", t.Mode),
+		zap.Int("count", t.Count),
+		zap.Int64("cost_points", t.CostPoints),
+		zap.Int("prompt_chars", len([]rune(t.Prompt))),
+		zap.String("prompt_excerpt", logPromptExcerpt(t.Prompt)),
+		zap.Int("ref_count", len(refs)),
+	}
+	if t.NegPrompt != nil && strings.TrimSpace(*t.NegPrompt) != "" {
+		fields = append(fields,
+			zap.Int("neg_prompt_chars", len([]rune(*t.NegPrompt))),
+			zap.String("neg_prompt_excerpt", logPromptExcerpt(*t.NegPrompt)),
+		)
+	}
+	if t.FromAPIKeyID != nil {
+		fields = append(fields, zap.Uint64("from_api_key_id", *t.FromAPIKeyID))
+	}
+	if t.ClientIP != nil && strings.TrimSpace(*t.ClientIP) != "" {
+		fields = append(fields, zap.String("client_ip", strings.TrimSpace(*t.ClientIP)))
+	}
+	fields = appendTaskParamString(fields, params, "ratio", "ratio", "aspect_ratio")
+	fields = appendTaskParamString(fields, params, "size", "size")
+	fields = appendTaskParamString(fields, params, "resolution", "resolution")
+	fields = appendTaskParamString(fields, params, "quality", "quality")
+	fields = appendTaskParamString(fields, params, "style", "style")
+	fields = appendTaskParamString(fields, params, "response_format", "response_format")
+	fields = appendTaskParamString(fields, params, "operation", "operation")
+	if duration, ok := taskParamInt(params, "duration"); ok {
+		fields = append(fields, zap.Int("duration", duration))
+	}
+	if seed, ok := taskParamInt(params, "seed"); ok {
+		fields = append(fields, zap.Int("seed", seed))
+	}
+	return fields
+}
+
+func appendTaskParamString(fields []zap.Field, params map[string]any, logKey string, keys ...string) []zap.Field {
+	if v := taskParamString(params, keys...); v != "" {
+		fields = append(fields, zap.String(logKey, v))
+	}
+	return fields
+}
+
+func taskParamString(params map[string]any, keys ...string) string {
+	if len(params) == 0 {
+		return ""
+	}
+	for _, key := range keys {
+		raw, ok := params[key]
+		if !ok || raw == nil {
+			continue
+		}
+		var v string
+		switch x := raw.(type) {
+		case string:
+			v = strings.TrimSpace(x)
+		case json.Number:
+			v = x.String()
+		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, bool:
+			v = fmt.Sprint(x)
+		default:
+			continue
+		}
+		if v != "" {
+			return truncate(v, 160)
+		}
+	}
+	return ""
+}
+
+func taskParamInt(params map[string]any, key string) (int, bool) {
+	if len(params) == 0 {
+		return 0, false
+	}
+	raw, ok := params[key]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	if n, ok := summaryInt(raw); ok {
+		return n, true
+	}
+	if s, ok := raw.(string); ok {
+		n, err := strconv.Atoi(strings.TrimSpace(s))
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func logPromptExcerpt(prompt string) string {
+	return truncate(strings.Join(strings.Fields(prompt), " "), generationLogPromptMaxLen)
+}
+
+func providerAssetSummaryFields(assets []provider.Asset) []zap.Field {
+	if len(assets) == 0 {
+		return nil
+	}
+	mimes := make([]string, 0, len(assets))
+	dimensions := make([]string, 0, len(assets))
+	urlTypes := make([]string, 0, len(assets))
+	var totalBytes int64
+	for _, asset := range assets {
+		if asset.Mime != "" {
+			mimes = append(mimes, truncate(asset.Mime, 80))
+		}
+		if asset.Width > 0 && asset.Height > 0 {
+			dimensions = append(dimensions, fmt.Sprintf("%dx%d", asset.Width, asset.Height))
+		}
+		if asset.SizeBytes > 0 {
+			totalBytes += asset.SizeBytes
+		}
+		urlTypes = append(urlTypes, generationAssetURLType(asset.URL))
+	}
+	fields := []zap.Field{zap.Strings("asset_url_types", urlTypes)}
+	if len(mimes) > 0 {
+		fields = append(fields, zap.Strings("asset_mimes", mimes))
+	}
+	if len(dimensions) > 0 {
+		fields = append(fields, zap.Strings("asset_dimensions", dimensions))
+	}
+	if totalBytes > 0 {
+		fields = append(fields, zap.Int64("asset_size_bytes_total", totalBytes))
+	}
+	return fields
+}
+
+func generationAssetURLType(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	switch {
+	case u == "":
+		return "empty"
+	case strings.HasPrefix(u, "data:"):
+		return "data_url"
+	case strings.HasPrefix(u, "/api/v1/gen/cached/"):
+		return "cached"
+	case strings.HasPrefix(u, "http://"), strings.HasPrefix(u, "https://"):
+		return "remote"
+	default:
+		return "relative"
+	}
+}
+
+func generationResultSummaryFields(results []*model.GenerationResult) []zap.Field {
+	if len(results) == 0 {
+		return nil
+	}
+	urls := make([]string, 0, len(results))
+	files := make([]string, 0, len(results))
+	dimensions := make([]string, 0, len(results))
+	var totalBytes int64
+	for _, result := range results {
+		if result == nil {
+			continue
+		}
+		if u := safeLogResultURL(result.URL); u != "" {
+			urls = append(urls, u)
+		}
+		if f := cachedResultFile(result.URL); f != "" {
+			files = append(files, f)
+		}
+		if result.ThumbURL != nil {
+			if f := cachedResultFile(*result.ThumbURL); f != "" {
+				files = append(files, f)
+			}
+		}
+		if result.Width != nil && result.Height != nil && *result.Width > 0 && *result.Height > 0 {
+			dimensions = append(dimensions, fmt.Sprintf("%dx%d", *result.Width, *result.Height))
+		}
+		if result.SizeBytes != nil && *result.SizeBytes > 0 {
+			totalBytes += *result.SizeBytes
+		}
+	}
+	fields := make([]zap.Field, 0, 4)
+	if len(urls) > 0 {
+		fields = append(fields, zap.Strings("result_urls", urls))
+	}
+	if len(files) > 0 {
+		fields = append(fields, zap.Strings("result_files", files))
+	}
+	if len(dimensions) > 0 {
+		fields = append(fields, zap.Strings("result_dimensions", dimensions))
+	}
+	if totalBytes > 0 {
+		fields = append(fields, zap.Int64("result_size_bytes_total", totalBytes))
+	}
+	return fields
+}
+
+func safeLogResultURL(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return ""
+	}
+	if strings.HasPrefix(u, "/api/v1/gen/cached/") {
+		return truncate(u, generationResultURLMaxLen)
+	}
+	if strings.HasPrefix(u, "data:") {
+		return "data:<redacted>"
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return truncate(u, 160)
+	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return truncate(parsed.String(), 240)
+}
+
+func cachedResultFile(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(u, "/api/v1/gen/cached/") {
+		return ""
+	}
+	rel := strings.TrimPrefix(u, "/api/v1/gen/cached/")
+	if rel == "" || strings.Contains(rel, "..") {
+		return ""
+	}
+	return filepath.Join(generationStorageRoot(), filepath.FromSlash(rel))
+}
+
+func generationStorageRoot() string {
+	root := strings.TrimSpace(os.Getenv("KLEIN_STORAGE_ROOT"))
+	if root == "" {
+		return "/app/storage/public"
+	}
+	return root
+}
+
+func logCachedAssetSaved(ctx context.Context, driver, taskID string, seq int, thumb bool, sourceType, contentType string, sizeBytes int64, publicURL, file string) {
+	logger.FromCtx(ctx).Info("asset.cache_saved",
+		zap.String("task_id", taskID),
+		zap.String("driver", driver),
+		zap.Int("seq", seq),
+		zap.Bool("thumb", thumb),
+		zap.String("source_type", sourceType),
+		zap.String("content_type", truncate(contentType, 120)),
+		zap.Int64("size_bytes", sizeBytes),
+		zap.String("public_url", safeLogResultURL(publicURL)),
+		zap.String("file", file),
+		zap.String("storage_root", generationStorageRoot()),
+	)
 }
 
 func (s *GenerationService) providerCredential(ctx context.Context, acc *model.Account, proxyURL string) (string, error) {
@@ -496,6 +917,13 @@ func (s *GenerationService) markProviderFailed(ctx context.Context, acc *model.A
 		cooldown = 0
 	}
 	s.pool.MarkFailed(ctx, acc.ID, reason, cooldown)
+}
+
+func (s *GenerationService) markProviderTransientCooldown(ctx context.Context, acc *model.Account, reason string, cooldown time.Duration) {
+	if acc == nil || s.pool == nil {
+		return
+	}
+	s.pool.MarkTransientCooldown(ctx, acc.ID, reason, cooldown)
 }
 
 func (s *GenerationService) disableProviderAccount(ctx context.Context, acc *model.Account, reason string) {
@@ -773,36 +1201,134 @@ func (s *GenerationService) resolveProxyURL(ctx context.Context, acc *model.Acco
 	return u.String(), nil
 }
 
-func (s *GenerationService) cacheResultAssets(ctx context.Context, t *model.GenerationTask, acc *model.Account, results []*model.GenerationResult) {
-	if len(results) == 0 || s.cfg == nil || s.aes == nil || acc == nil {
-		return
+func (s *GenerationService) cacheResultAssets(ctx context.Context, t *model.GenerationTask, acc *model.Account, results []*model.GenerationResult) error {
+	if len(results) == 0 {
+		return nil
 	}
-	driver := strings.ToLower(strings.TrimSpace(s.cfg.GetString(ctx, "storage.result_cache_driver", "local")))
-	if driver == "off" || driver == "none" {
-		return
+	driver := s.resultCacheDriver(ctx)
+	if driver == "off" {
+		return ensureResultURLsPersistable(results)
 	}
-	if driver == "oss" && !s.cfg.GetBool(ctx, "oss.enabled", false) {
-		driver = "local"
+	var (
+		cached       int
+		cookie       string
+		cookieLoaded bool
+		cookieErr    error
+	)
+	loadCookie := func() string {
+		if cookieLoaded {
+			return cookie
+		}
+		cookieLoaded = true
+		if s.aes == nil || acc == nil {
+			cookieErr = fmt.Errorf("missing account credential for asset cache")
+			return ""
+		}
+		plain, err := s.aes.Decrypt(acc.CredentialEnc)
+		if err != nil {
+			cookieErr = err
+			logger.FromCtx(ctx).Warn("asset.cache.decrypt_failed", zap.Error(err))
+			return ""
+		}
+		cookie = buildCookieForAssetDownload(string(plain))
+		return cookie
 	}
-	if driver != "local" && driver != "oss" {
-		driver = "local"
-	}
-	plain, err := s.aes.Decrypt(acc.CredentialEnc)
-	if err != nil {
-		logger.FromCtx(ctx).Warn("asset.cache.decrypt_failed", zap.Error(err))
-		return
-	}
-	cookie := buildCookieForAssetDownload(string(plain))
 	for i, gr := range results {
-		if u, ok := s.cacheOneAsset(ctx, driver, cookie, gr.URL, t.TaskID, i, false); ok {
-			gr.URL = u
+		canCacheURL := true
+		if needsCredentialForAssetCache(gr.URL) {
+			_ = loadCookie()
+			if cookieErr != nil {
+				canCacheURL = false
+			}
+		}
+		if canCacheURL {
+			if u, ok := s.cacheOneAsset(ctx, driver, cookie, gr.URL, t.TaskID, i, false); ok {
+				gr.URL = u
+				cached++
+			}
 		}
 		if gr.ThumbURL != nil && *gr.ThumbURL != "" {
-			if u, ok := s.cacheOneAsset(ctx, driver, cookie, *gr.ThumbURL, t.TaskID, i, true); ok {
-				gr.ThumbURL = &u
+			canCacheThumb := true
+			if needsCredentialForAssetCache(*gr.ThumbURL) {
+				_ = loadCookie()
+				if cookieErr != nil {
+					canCacheThumb = false
+				}
+			}
+			if canCacheThumb {
+				if u, ok := s.cacheOneAsset(ctx, driver, cookie, *gr.ThumbURL, t.TaskID, i, true); ok {
+					gr.ThumbURL = &u
+					cached++
+				}
 			}
 		}
 	}
+	if err := ensureResultURLsPersistable(results); err != nil {
+		return err
+	}
+	logger.FromCtx(ctx).Info("generation.cache_completed",
+		append([]zap.Field{
+			zap.String("task_id", t.TaskID),
+			zap.String("driver", driver),
+			zap.Int("result_count", len(results)),
+			zap.Int("cached_count", cached),
+			zap.String("storage_root", generationStorageRoot()),
+		}, generationResultSummaryFields(results)...)...,
+	)
+	return nil
+}
+
+func (s *GenerationService) resultCacheDriver(ctx context.Context) string {
+	driver := "local"
+	if s != nil && s.cfg != nil {
+		driver = strings.ToLower(strings.TrimSpace(s.cfg.GetString(ctx, "storage.result_cache_driver", "local")))
+	}
+	if driver == "off" || driver == "none" {
+		return "off"
+	}
+	if driver == "oss" && (s == nil || s.cfg == nil || !s.cfg.GetBool(ctx, "oss.enabled", false)) {
+		return "local"
+	}
+	if driver != "local" && driver != "oss" {
+		return "local"
+	}
+	return driver
+}
+
+func needsCredentialForAssetCache(rawURL string) bool {
+	u := strings.TrimSpace(rawURL)
+	return u != "" && !strings.HasPrefix(u, "data:") && !strings.HasPrefix(u, "/api/v1/gen/cached/")
+}
+
+func ensureResultURLsPersistable(results []*model.GenerationResult) error {
+	for _, gr := range results {
+		if gr == nil {
+			continue
+		}
+		if err := ensureResultURLPersistable("url", gr.URL); err != nil {
+			return fmt.Errorf("result %s/%d %w", gr.TaskID, gr.Seq, err)
+		}
+		if gr.ThumbURL != nil && *gr.ThumbURL != "" {
+			if err := ensureResultURLPersistable("thumb_url", *gr.ThumbURL); err != nil {
+				return fmt.Errorf("result %s/%d %w", gr.TaskID, gr.Seq, err)
+			}
+		}
+	}
+	return nil
+}
+
+func ensureResultURLPersistable(field, rawURL string) error {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return fmt.Errorf("%s is empty", field)
+	}
+	if strings.HasPrefix(u, "data:") {
+		return fmt.Errorf("%s remains inline data URL after cache", field)
+	}
+	if len(u) > generationResultURLMaxLen {
+		return fmt.Errorf("%s length %d exceeds %d", field, len(u), generationResultURLMaxLen)
+	}
+	return nil
 }
 
 func (s *GenerationService) cacheOneAsset(ctx context.Context, driver, cookie, rawURL, taskID string, seq int, thumb bool) (string, bool) {
@@ -834,10 +1360,7 @@ func (s *GenerationService) cacheOneAsset(ctx context.Context, driver, cookie, r
 	ext := assetExt(source, resp.Header.Get("Content-Type"), thumb)
 	now := time.Now()
 	rel := path.Join("generated", now.Format("2006"), now.Format("01"), now.Format("02"), fmt.Sprintf("%s_%d%s%s", taskID, seq, map[bool]string{true: "_thumb", false: ""}[thumb], ext))
-	root := strings.TrimSpace(os.Getenv("KLEIN_STORAGE_ROOT"))
-	if root == "" {
-		root = "/app/storage/public"
-	}
+	root := generationStorageRoot()
 	dst := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		logger.FromCtx(ctx).Warn("asset.cache.mkdir_failed", zap.Error(err))
@@ -863,11 +1386,13 @@ func (s *GenerationService) cacheOneAsset(ctx context.Context, driver, cookie, r
 	localURL := "/api/v1/gen/cached/" + rel
 	if driver == "oss" {
 		if ossURL, err := s.uploadCachedAssetToOSS(ctx, dst, rel, resp.Header.Get("Content-Type")); err == nil && ossURL != "" {
+			logCachedAssetSaved(ctx, driver, taskID, seq, thumb, "remote", resp.Header.Get("Content-Type"), written, ossURL, dst)
 			return ossURL, true
 		} else if err != nil {
 			logger.FromCtx(ctx).Warn("asset.cache.oss_upload_failed", zap.String("file", dst), zap.Error(err))
 		}
 	}
+	logCachedAssetSaved(ctx, driver, taskID, seq, thumb, "remote", resp.Header.Get("Content-Type"), written, localURL, dst)
 	return localURL, true
 }
 
@@ -895,10 +1420,7 @@ func (s *GenerationService) cacheDataURLAsset(ctx context.Context, driver, rawUR
 	ext := assetExt("", contentType, thumb)
 	now := time.Now()
 	rel := path.Join("generated", now.Format("2006"), now.Format("01"), now.Format("02"), fmt.Sprintf("%s_%d%s%s", taskID, seq, map[bool]string{true: "_thumb", false: ""}[thumb], ext))
-	root := strings.TrimSpace(os.Getenv("KLEIN_STORAGE_ROOT"))
-	if root == "" {
-		root = "/app/storage/public"
-	}
+	root := generationStorageRoot()
 	dst := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		logger.FromCtx(ctx).Warn("asset.cache.mkdir_failed", zap.Error(err))
@@ -911,11 +1433,13 @@ func (s *GenerationService) cacheDataURLAsset(ctx context.Context, driver, rawUR
 	localURL := "/api/v1/gen/cached/" + rel
 	if driver == "oss" {
 		if ossURL, err := s.uploadCachedAssetToOSS(ctx, dst, rel, contentType); err == nil && ossURL != "" {
+			logCachedAssetSaved(ctx, driver, taskID, seq, thumb, "data_url", contentType, int64(len(data)), ossURL, dst)
 			return ossURL, true
 		} else if err != nil {
 			logger.FromCtx(ctx).Warn("asset.cache.oss_upload_failed", zap.String("file", dst), zap.Error(err))
 		}
 	}
+	logCachedAssetSaved(ctx, driver, taskID, seq, thumb, "data_url", contentType, int64(len(data)), localURL, dst)
 	return localURL, true
 }
 
@@ -1145,7 +1669,15 @@ func extractCookieValue(cookie, name string) string {
 }
 
 func (s *GenerationService) failTask(ctx context.Context, t *model.GenerationTask, reason string) {
+	if t == nil {
+		return
+	}
 	displayReason := userFacingGenerationError(reason)
+	fields := append(generationTaskBaseFields(t), generationTaskDetailFields(t, nil, nil)...)
+	fields = append(fields,
+		zap.String("error", truncate(displayReason, 500)),
+	)
+	logger.FromCtx(ctx).Warn("generation.task_failed", fields...)
 	if err := s.repo.SetFailed(ctx, t.TaskID, displayReason); err != nil {
 		logger.FromCtx(ctx).Warn("gen.fail.update_status", zap.Error(err))
 	}
@@ -1234,6 +1766,12 @@ func retryableProviderError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if isChatGPTWebChallengeError(err) {
+		return false
+	}
+	if isChatGPTWebContentPolicyError(err) {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
 	return isFatalOAuthRefreshError(err) ||
 		isUsageLimitReachedError(err) ||
@@ -1264,12 +1802,63 @@ func isGrokRetryableForbiddenError(msg string) bool {
 		strings.Contains(msg, "request rejected by anti-bot rules")
 }
 
+func isChatGPTWebChallengeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isChatGPTWebChallengeMessage(err.Error())
+}
+
+func isChatGPTWebChallengeMessage(msg string) bool {
+	msg = strings.ToLower(msg)
+	return strings.Contains(msg, provider.ErrorCodeChatGPTWebChallenge) ||
+		(strings.Contains(msg, "web.bootstrap") && strings.Contains(msg, "cf-mitigated")) ||
+		(strings.Contains(msg, "web.bootstrap") && strings.Contains(msg, "just a moment"))
+}
+
+func isChatGPTWebContentPolicyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isChatGPTWebContentPolicyMessage(err.Error())
+}
+
+func isChatGPTWebContentPolicyMessage(msg string) bool {
+	msg = strings.ToLower(strings.TrimSpace(msg))
+	return strings.Contains(msg, provider.ErrorCodeChatGPTWebContentPolicy) ||
+		strings.Contains(msg, "content_policy") ||
+		strings.Contains(msg, "content policy") ||
+		strings.Contains(msg, "内容政策") ||
+		strings.Contains(msg, "生成的图片可能违反") ||
+		strings.Contains(msg, "请重试或修改提示语")
+}
+
+func isChatGPTWebImageLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isChatGPTWebImageLimitMessage(err.Error())
+}
+
+func isChatGPTWebImageLimitMessage(msg string) bool {
+	msg = strings.ToLower(strings.TrimSpace(msg))
+	msg = strings.ReplaceAll(msg, "’", "'")
+	msg = strings.ReplaceAll(msg, "‘", "'")
+	msg = strings.ReplaceAll(msg, "can’t", "can't")
+	return strings.Contains(msg, provider.ErrorCodeChatGPTWebImageLimit) ||
+		strings.Contains(msg, "image_limit") ||
+		(strings.Contains(msg, "free plan limit") && strings.Contains(msg, "image generation")) ||
+		(strings.Contains(msg, "image generation requests") && strings.Contains(msg, "limit resets")) ||
+		strings.Contains(msg, "you can create more images when the limit resets")
+}
+
 func isUsageLimitReachedError(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "usage_limit_reached") ||
+	return isChatGPTWebImageLimitError(err) ||
+		strings.Contains(msg, "usage_limit_reached") ||
 		strings.Contains(msg, "the usage limit has been reached") ||
 		strings.Contains(msg, "\"plan_type\":\"free\"") ||
 		strings.Contains(msg, "\"plan_type\": \"free\"")
@@ -1294,6 +1883,12 @@ func providerCooldown(err error) time.Duration {
 	if err == nil {
 		return 5 * time.Minute
 	}
+	if isChatGPTWebChallengeError(err) {
+		return 5 * time.Minute
+	}
+	if isChatGPTWebContentPolicyError(err) {
+		return 0
+	}
 	msg := strings.ToLower(err.Error())
 	if isGrokRetryableForbiddenError(msg) {
 		return 0
@@ -1315,6 +1910,12 @@ func providerCooldown(err error) time.Duration {
 func userFacingGenerationError(reason string) string {
 	msg := strings.ToLower(reason)
 	switch {
+	case isChatGPTWebContentPolicyMessage(msg):
+		return "上游拒绝生成：提示词可能触发内容政策，请修改提示后重试"
+	case isChatGPTWebImageLimitMessage(msg):
+		return "ChatGPT 图片生成额度已用尽，请等待额度重置或更换账号后重试"
+	case isChatGPTWebChallengeMessage(msg):
+		return "ChatGPT Web 触发验证/风控，请在管理后台检查账号代理或切换 HTTP 协议后重试"
 	case strings.Contains(msg, "just a moment"), strings.Contains(msg, "cloudflare"):
 		return "GROK 触发了 Cloudflare 验证，请配置可用的 CF Cookie/代理后再试"
 	case strings.Contains(msg, "grok video http 429"), strings.Contains(msg, "too many requests"):
