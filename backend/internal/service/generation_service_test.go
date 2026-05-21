@@ -90,6 +90,72 @@ func TestChatGPTWebImageLimitIsQuotaLimitedUserFacingError(t *testing.T) {
 	}
 }
 
+func TestChatGPTCodexImageLimitIsQuotaLimitedUserFacingError(t *testing.T) {
+	err := errors.New(`provider call: chatgpt_codex_image_limit: gpt image2 codex image_limit: You've hit the free plan limit for image generation requests. You can create more images when the limit resets in 20 hours and 22 minutes.`)
+	if !isChatGPTWebImageLimitError(err) {
+		t.Fatalf("expected ChatGPT codex image limit error")
+	}
+	if !isUsageLimitReachedError(err) {
+		t.Fatalf("expected codex image limit to be treated as usage limit")
+	}
+	if !retryableProviderError(err) {
+		t.Fatalf("codex image limit should retry through account rotation when another account is available")
+	}
+	got := userFacingGenerationError(err.Error())
+	want := "ChatGPT 图片生成额度已用尽，请等待额度重置或更换账号后重试"
+	if got != want {
+		t.Fatalf("userFacingGenerationError() = %q, want %q", got, want)
+	}
+}
+
+func TestKnownZeroCodexImageQuota(t *testing.T) {
+	zeroMeta := `{"client_id":"app_EMoamEEZ73f0CkXaXp7hrann","image_quota_remaining":0,"image_quota_total":2}`
+	nonZeroMeta := `{"client_id":"app_EMoamEEZ73f0CkXaXp7hrann","image_quota_remaining":1,"image_quota_total":2}`
+	unknownMeta := `{"client_id":"app_EMoamEEZ73f0CkXaXp7hrann"}`
+
+	if !knownZeroCodexImageQuota(&model.Account{Provider: model.ProviderGPT, AuthType: model.AuthTypeOAuth, OAuthMeta: &zeroMeta}) {
+		t.Fatalf("expected known zero quota")
+	}
+	if knownZeroCodexImageQuota(&model.Account{Provider: model.ProviderGPT, AuthType: model.AuthTypeOAuth, OAuthMeta: &nonZeroMeta}) {
+		t.Fatalf("non-zero quota should be available")
+	}
+	if knownZeroCodexImageQuota(&model.Account{Provider: model.ProviderGPT, AuthType: model.AuthTypeOAuth, OAuthMeta: &unknownMeta}) {
+		t.Fatalf("unknown quota should not be treated as zero")
+	}
+}
+
+func TestCodexZeroQuotaUserFacingError(t *testing.T) {
+	got := userFacingGenerationError(`pick account: [502203] 暂无可用 Codex 图片账号：候选账号图片额度为 0`)
+	want := "暂无可用 Codex 图片账号：候选账号图片额度为 0"
+	if got != want {
+		t.Fatalf("userFacingGenerationError() = %q, want %q", got, want)
+	}
+}
+
+func TestChatGPTWebLocalPathErrorIsTransientProviderPath(t *testing.T) {
+	err := errors.New(`provider call: gpt image2 web wait: context deadline exceeded`)
+	if !isTransientProviderPathError(model.ProviderGPT, err) {
+		t.Fatalf("expected ChatGPT web wait timeout to be a transient provider path error")
+	}
+	if isUsageLimitReachedError(err) {
+		t.Fatalf("web wait timeout should not be treated as usage limit")
+	}
+	if retryableProviderError(err) {
+		t.Fatalf("web wait timeout should not rotate through accounts")
+	}
+}
+
+func TestChatGPTWebQuotaAndChallengeAreNotLocalPathErrors(t *testing.T) {
+	quotaErr := errors.New(`provider call: chatgpt_web_image_limit: image_limit: You've hit the free plan limit for image generation requests.`)
+	if isTransientProviderPathError(model.ProviderGPT, quotaErr) {
+		t.Fatalf("quota limit should not be classified as local provider path error")
+	}
+	challengeErr := errors.New(`provider call: chatgpt_web_challenge: web.bootstrap HTTP 403`)
+	if isTransientProviderPathError(model.ProviderGPT, challengeErr) {
+		t.Fatalf("challenge should not be classified as local provider path error")
+	}
+}
+
 func TestCacheResultAssetsStoresDataURLAsLocalShortURL(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("KLEIN_STORAGE_ROOT", root)

@@ -29,6 +29,9 @@ const (
 	// ErrorCodeChatGPTWebImageLimit marks ChatGPT Web image requests stopped by
 	// account-level image generation quota limits.
 	ErrorCodeChatGPTWebImageLimit = "chatgpt_web_image_limit"
+	// ErrorCodeChatGPTCodexImageLimit marks ChatGPT Codex image requests stopped
+	// by account-level image generation quota limits.
+	ErrorCodeChatGPTCodexImageLimit = "chatgpt_codex_image_limit"
 )
 
 // Mode 生成模式。

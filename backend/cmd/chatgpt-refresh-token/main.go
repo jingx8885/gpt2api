@@ -252,10 +252,10 @@ func (s *oauthServer) home(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, `<!doctype html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <title>gpt2api Credential Helper</title>
+  <title>gpt2api Credential Helper / 凭证助手</title>
   <style>
     :root { color-scheme: light; --border: #d0d7de; --muted: #57606a; --bg: #f6f8fa; --ink: #24292f; --accent: #0969da; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 920px; margin: 48px auto; padding: 0 20px 40px; line-height: 1.5; color: var(--ink); }
@@ -271,16 +271,16 @@ func (s *oauthServer) home(w http.ResponseWriter, r *http.Request) {
   </style>
 </head>
 <body>
-  <h1>gpt2api Credential Helper</h1>
-  <p>Choose which local credential flow you want to use. Sensitive values stay in this local browser page unless an OAuth flow explicitly saves a token JSON file.</p>
+  <h1>gpt2api Credential Helper / 凭证助手</h1>
+  <p>请选择要使用的本地凭证获取流程。除 OAuth 流程会明确保存 token JSON 文件外，敏感内容只在这个本地浏览器页面中展示。</p>
   <div class="choices">
     <a class="choice" href="/auth/start">
       <strong>ChatGPT / Codex OAuth</strong>
-      <span>Start the OpenAI Codex OAuth flow and exchange the callback for <code>access_token</code> and <code>refresh_token</code>.</span>
+      <span>启动 OpenAI Codex OAuth 授权流程，并把回调 code 兑换成 <code>access_token</code> 和 <code>refresh_token</code>。</span>
     </a>
     <a class="choice" href="/grok">
-      <strong>Grok Token</strong>
-      <span>Read or parse the <code>sso</code> / <code>sso-rw</code> cookies from a logged-in Grok browser profile for the admin account form.</span>
+      <strong>Grok Token / Grok 令牌</strong>
+      <span>从已登录 Grok 的浏览器 Profile 读取或解析 <code>sso</code> / <code>sso-rw</code> Cookie，用于填写后台账号表单。</span>
     </a>
   </div>
 </body>
@@ -294,10 +294,10 @@ func (s *oauthServer) grokTokenPage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, `<!doctype html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <title>Grok Token Helper</title>
+  <title>Grok Token Helper / Grok 令牌助手</title>
   <style>
     :root { color-scheme: light; --border: #d0d7de; --muted: #57606a; --bg: #f6f8fa; --ink: #24292f; --ok: #1a7f37; --fail: #cf222e; --warn: #9a6700; --accent: #0969da; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 1120px; margin: 40px auto; padding: 0 20px 40px; line-height: 1.5; color: var(--ink); background: #fff; }
@@ -325,39 +325,39 @@ func (s *oauthServer) grokTokenPage(w http.ResponseWriter, r *http.Request) {
     @media (max-width: 760px) { .top, .grid { display: block; } .kv { margin: 10px 0; } }
   </style>
 </head>
-<body>
+	<body>
   <div class="top">
     <div>
-      <h1>Grok Token Helper</h1>
-      <p>This page helps fill the gpt2api admin form: <code>Provider=GROK</code>, auth type <code>Grok Token</code>, token from the Grok Web <code>sso</code> cookie.</p>
+      <h1>Grok Token Helper / Grok 令牌助手</h1>
+      <p>这个页面用于辅助填写 gpt2api 管理后台账号表单：<code>Provider=GROK</code>，认证类型为 <code>Grok Token</code>，令牌来自 Grok Web 的 <code>sso</code> Cookie。</p>
     </div>
-    <a class="button" href="/">Back</a>
+    <a class="button" href="/">返回首页</a>
   </div>
 
   <section class="panel">
-    <h2>1. Extension Bridge</h2>
-    <p>A normal localhost page cannot read <code>grok.com</code> cookies. Install the local Chrome extension once, then this page can ask it to read the logged-in Grok profile cookies.</p>
-    <p><span id="extension-status" class="status">Extension not detected yet</span></p>
+    <h2>1. 扩展桥接 / Extension Bridge</h2>
+    <p>普通 localhost 页面不能直接读取 <code>grok.com</code> Cookie。安装一次本地 Chrome 扩展后，本页面就可以请求扩展读取当前已登录 Grok Profile 的 Cookie。</p>
+    <p><span id="extension-status" class="status">尚未检测到扩展</span></p>
     <div class="actions">
-      <a class="button" href="/grok/extension.zip">Download Chrome Extension ZIP</a>
-      <a class="button" href="https://grok.com/" target="_blank" rel="noreferrer">Open Grok</a>
-      <button type="button" id="fetch-grok-token" class="primary">Get Grok Token</button>
+      <a class="button" href="/grok/extension.zip">下载 Chrome 扩展 ZIP</a>
+      <a class="button" href="https://grok.com/" target="_blank" rel="noreferrer">打开 Grok</a>
+      <button type="button" id="fetch-grok-token" class="primary">获取 Grok Token</button>
     </div>
-    <p class="muted">Install steps: download the ZIP, unzip it, open <code>chrome://extensions</code>, enable Developer mode, then use Load unpacked to select the unzipped folder.</p>
+    <p class="muted">安装步骤：下载 ZIP 并解压，打开 <code>chrome://extensions</code>，启用开发者模式，然后点击“加载已解压的扩展程序”选择解压后的文件夹。</p>
   </section>
 
   <section class="panel">
-    <h2>2. Manual Fallback</h2>
-    <p>If the extension is not installed, paste a pure token, <code>sso=...</code>, or a full Cookie header here. Parsing happens only in this page.</p>
-    <textarea id="manual-grok-cookie" spellcheck="false" placeholder="Paste sso value or Cookie header, for example: sso=...; sso-rw=..."></textarea>
+    <h2>2. 手动粘贴备用 / Manual Fallback</h2>
+    <p>如果暂时不安装扩展，也可以在这里粘贴纯 token、<code>sso=...</code>，或者完整 Cookie header。解析只在本页面内完成。</p>
+    <textarea id="manual-grok-cookie" spellcheck="false" placeholder="粘贴 sso 值或 Cookie header，例如：sso=...; sso-rw=..."></textarea>
     <div class="actions">
-      <button type="button" id="parse-manual-grok">Parse Pasted Token</button>
-      <button type="button" id="clear-grok-token">Clear</button>
+      <button type="button" id="parse-manual-grok">解析粘贴的 Token</button>
+      <button type="button" id="clear-grok-token">清空</button>
     </div>
   </section>
 
   <section class="panel">
-    <h2>3. Admin Fill Hints</h2>
+    <h2>3. 后台填写建议 / Admin Fill Hints</h2>
     <div class="grid">
       <div class="kv"><strong>Provider</strong><span id="hint-provider">GROK</span></div>
       <div class="kv"><strong>Auth Type</strong><span id="hint-auth-type">Grok Token</span></div>
@@ -366,8 +366,8 @@ func (s *oauthServer) grokTokenPage(w http.ResponseWriter, r *http.Request) {
       <div class="kv"><strong>sso-rw</strong><span id="hint-sso-rw">-</span></div>
       <div class="kv"><strong>cf_clearance</strong><span id="hint-cf">-</span></div>
     </div>
-    <h3>Copyable Result</h3>
-    <pre id="grok-result">No Grok token parsed yet.</pre>
+    <h3>可复制结果 / Copyable Result</h3>
+    <pre id="grok-result">尚未解析 Grok token。</pre>
   </section>
 
   <script>
@@ -414,13 +414,13 @@ func (s *oauthServer) grokTokenPage(w http.ResponseWriter, r *http.Request) {
     return raw.replace(/^Cookie:\s*/i, "");
   }
 
-  function parseCookieText(raw) {
-    raw = extractCookieHeader(raw);
-    var cookies = {};
-    var names = [];
-    if (!raw) {
-      return { ok: false, provider: "GROK", auth_type: "Grok Token", error: "empty input" };
-    }
+	  function parseCookieText(raw) {
+	    raw = extractCookieHeader(raw);
+	    var cookies = {};
+	    var names = [];
+	    if (!raw) {
+	      return { ok: false, provider: "GROK", auth_type: "Grok Token", error: "输入为空 / empty input" };
+	    }
     if (raw.indexOf("=") < 0) {
       cookies.sso = normalizeToken(raw);
       names.push("sso");
@@ -467,47 +467,47 @@ func (s *oauthServer) grokTokenPage(w http.ResponseWriter, r *http.Request) {
       has_sso_rw: Boolean(ssoRW),
       has_cf_clearance: Boolean(cf),
       cookie_names: names
-    };
-    if (!sso) out.error = "No sso cookie found. Log in to https://grok.com first, then try again.";
-    return out;
-  }
+	    };
+	    if (!sso) out.error = "没有找到 sso Cookie。请先登录 https://grok.com，然后重试。";
+	    return out;
+	  }
 
   function renderSummary(summary) {
     hintName.textContent = summary.recommended_name || "-";
     hintToken.textContent = summary.recommended_grok_token || "-";
-    hintSSORW.textContent = summary.has_sso_rw ? "found" : "not found";
-    hintCF.textContent = summary.has_cf_clearance ? "found" : "not found";
-    resultEl.textContent = JSON.stringify(summary, null, 2);
-  }
+	    hintSSORW.textContent = summary.has_sso_rw ? "已找到" : "未找到";
+	    hintCF.textContent = summary.has_cf_clearance ? "已找到" : "未找到";
+	    resultEl.textContent = JSON.stringify(summary, null, 2);
+	  }
 
   window.addEventListener("message", function (event) {
     if (event.source !== window || !event.data || event.data.source !== extensionSource) return;
-    if (event.data.type === "GROK_EXTENSION_READY") {
-      setStatus("ok", "Extension ready");
-      return;
-    }
+	    if (event.data.type === "GROK_EXTENSION_READY") {
+	      setStatus("ok", "扩展已就绪");
+	      return;
+	    }
     if (event.data.type !== "GROK_COOKIES_RESULT") return;
     if (fetchTimer) {
       window.clearTimeout(fetchTimer);
       fetchTimer = null;
     }
-    if (!event.data.ok) {
-      setStatus("fail", event.data.error || "Extension failed to read Grok cookies");
-      renderSummary({ ok: false, provider: "GROK", auth_type: "Grok Token", error: event.data.error || "Extension failed" });
-      return;
-    }
-    setStatus("ok", "Extension ready");
-    renderSummary(parseCookieObjects(event.data.cookies || []));
-  });
+	    if (!event.data.ok) {
+	      setStatus("fail", event.data.error || "扩展读取 Grok Cookie 失败");
+	      renderSummary({ ok: false, provider: "GROK", auth_type: "Grok Token", error: event.data.error || "扩展失败" });
+	      return;
+	    }
+	    setStatus("ok", "扩展已就绪");
+	    renderSummary(parseCookieObjects(event.data.cookies || []));
+	  });
 
-  fetchButton.addEventListener("click", function () {
-    setStatus("", "Waiting for extension response...");
-    window.postMessage({ source: bridgeSource, type: "GET_GROK_COOKIES" }, "*");
-    if (fetchTimer) window.clearTimeout(fetchTimer);
-    fetchTimer = window.setTimeout(function () {
-      setStatus("fail", "Extension not detected. Install or reload the extension, then refresh this page.");
-    }, 1600);
-  });
+	  fetchButton.addEventListener("click", function () {
+	    setStatus("", "等待扩展响应...");
+	    window.postMessage({ source: bridgeSource, type: "GET_GROK_COOKIES" }, "*");
+	    if (fetchTimer) window.clearTimeout(fetchTimer);
+	    fetchTimer = window.setTimeout(function () {
+	      setStatus("fail", "未检测到扩展。请安装或重新加载扩展，然后刷新本页面。");
+	    }, 1600);
+	  });
 
   parseManualButton.addEventListener("click", function () {
     renderSummary(parseCookieText(manualInput.value));
@@ -518,16 +518,16 @@ func (s *oauthServer) grokTokenPage(w http.ResponseWriter, r *http.Request) {
   clearButton.addEventListener("click", function () {
     manualInput.value = "";
     hintName.textContent = "-";
-    hintToken.textContent = "-";
-    hintSSORW.textContent = "-";
-    hintCF.textContent = "-";
-    resultEl.textContent = "No Grok token parsed yet.";
-    manualInput.focus();
-  });
+	    hintToken.textContent = "-";
+	    hintSSORW.textContent = "-";
+	    hintCF.textContent = "-";
+	    resultEl.textContent = "尚未解析 Grok token。";
+	    manualInput.focus();
+	  });
 
-  if (document.documentElement.getAttribute("data-gpt2api-grok-extension") === "ready") {
-    setStatus("ok", "Extension ready");
-  }
+	  if (document.documentElement.getAttribute("data-gpt2api-grok-extension") === "ready") {
+	    setStatus("ok", "扩展已就绪");
+	  }
 })();
   </script>
 </body>
@@ -733,18 +733,18 @@ window.addEventListener("message", (event) => {
 }
 
 func grokExtensionReadme() string {
-	return `gpt2api Grok Token Helper Extension
+	return `gpt2api Grok Token Helper Extension / Grok 令牌助手扩展
 
-Install:
-1. Open chrome://extensions
-2. Enable Developer mode
-3. Click "Load unpacked"
-4. Select this unzipped folder
-5. Log in to https://grok.com in the same Chrome profile
-6. Return to http://127.0.0.1:1455/grok and click "Get Grok Token"
+安装步骤：
+1. 打开 chrome://extensions
+2. 启用“开发者模式”
+3. 点击“加载已解压的扩展程序”
+4. 选择这个解压后的文件夹
+5. 在同一个 Chrome Profile 登录 https://grok.com
+6. 回到 http://127.0.0.1:1455/grok，点击“获取 Grok Token”
 
-The extension only reads sso, sso-rw, and cf_clearance cookies from grok.com and returns them to the local helper page.
-If the helper page was already open before installation, refresh http://127.0.0.1:1455/grok once.
+这个扩展只读取 grok.com 的 sso、sso-rw 和 cf_clearance Cookie，并把结果返回给本地 helper 页面。
+如果安装扩展前 helper 页面已经打开，请刷新一次 http://127.0.0.1:1455/grok。
 `
 }
 
@@ -893,7 +893,7 @@ func (s *oauthServer) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(token.RefreshToken) == "" {
-		renderOAuthDebugPage(w, r.Context(), s.client, http.StatusBadGateway, "Token response missing refresh_token", "The token endpoint returned an access token, but offline access was not granted.", "", token, map[string]any{
+		renderOAuthDebugPage(w, r.Context(), s.client, http.StatusBadGateway, "Token response missing refresh_token / 响应缺少 refresh_token", "Token endpoint 返回了 access_token，但没有授予 offline access，因此没有 refresh_token。", "", token, map[string]any{
 			"ok":      false,
 			"message": "token endpoint did not return refresh_token; offline access was not granted",
 		})
@@ -912,7 +912,7 @@ func (s *oauthServer) callback(w http.ResponseWriter, r *http.Request) {
 }
 
 func renderTokenSaved(w http.ResponseWriter, ctx context.Context, client *http.Client, visiblePath string, token *tokenResponse) {
-	renderOAuthDebugPage(w, ctx, client, http.StatusOK, "Token saved", "The token JSON was saved locally. Keep that file private because the refresh_token can mint new access tokens.", visiblePath, token, nil)
+	renderOAuthDebugPage(w, ctx, client, http.StatusOK, "Token saved / Token 已保存", "Token JSON 已保存到本地。请妥善保管这个文件，因为 refresh_token 可以继续换取新的 access token。", visiblePath, token, nil)
 }
 
 func renderOAuthDebugPage(w http.ResponseWriter, ctx context.Context, client *http.Client, status int, title string, summary string, visiblePath string, token *tokenResponse, exchangeInfo map[string]any) {
@@ -948,7 +948,7 @@ func renderOAuthDebugPage(w http.ResponseWriter, ctx context.Context, client *ht
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, `<!doctype html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <title>%s</title>
@@ -986,52 +986,52 @@ func renderOAuthDebugPage(w http.ResponseWriter, ctx context.Context, client *ht
     <span class="badge %s">HTTP %d</span>
   </div>
 
-  <section class="panel%s">
-    <h2>1. Local Exchange Environment</h2>
-    <p>This is the network egress used by the local helper/backend when it talks to <code>auth.openai.com</code>. It can differ from the LovBrowser proxy.</p>
-    %s
-    <div class="grid">
-      <div class="kv"><strong>IP</strong>%s</div>
-      <div class="kv"><strong>Country / Region / City</strong>%s</div>
-      <div class="kv"><strong>ASN / Org</strong>%s</div>
-      <div class="kv"><strong>Timezone</strong>%s</div>
-    </div>
-    <h3>Environment JSON</h3>
-    <pre>%s</pre>
-  </section>
+	  <section class="panel%s">
+	    <h2>1. 本地兑换环境 / Local Exchange Environment</h2>
+	    <p>这里显示本地 helper/backend 访问 <code>auth.openai.com</code> 时使用的网络出口。它可能和 LovBrowser 或 Chrome 浏览器代理不一致。</p>
+	    %s
+	    <div class="grid">
+	      <div class="kv"><strong>IP</strong>%s</div>
+	      <div class="kv"><strong>国家 / 地区 / 城市</strong>%s</div>
+	      <div class="kv"><strong>ASN / Org</strong>%s</div>
+	      <div class="kv"><strong>时区 / Timezone</strong>%s</div>
+	    </div>
+	    <h3>环境 JSON / Environment JSON</h3>
+	    <pre>%s</pre>
+	  </section>
 
-  <section class="panel">
-    <h2>2. Current Auth / OAuth Result</h2>
-    <p>Use the decoded <code>client_id</code> with the matching <code>refresh_token</code> when saving this account in the admin panel.</p>
-    <div class="grid">
-      <div class="kv"><strong>Saved File</strong>%s</div>
-      <div class="kv"><strong>Recommended Client ID</strong>%s</div>
-      <div class="kv"><strong>Session ID</strong>%s</div>
-      <div class="kv"><strong>Expires At</strong>%s</div>
-    </div>
-    %s
-    <h3>Admin Fill Hints</h3>
-    <pre>%s</pre>
-    <h3>Decoded OAuth Access Token</h3>
-    <pre>%s</pre>
-    <h3>OAuth Token JSON</h3>
-    <pre class="dark">%s</pre>
-  </section>
+	  <section class="panel">
+	    <h2>2. 当前 Auth / OAuth 结果 / Current Auth / OAuth Result</h2>
+	    <p>在管理后台保存这个账号时，请使用解析出的 <code>client_id</code>，并与同一响应里的 <code>refresh_token</code> 配套填写。</p>
+	    <div class="grid">
+	      <div class="kv"><strong>保存文件 / Saved File</strong>%s</div>
+	      <div class="kv"><strong>建议 Client ID</strong>%s</div>
+	      <div class="kv"><strong>Session ID</strong>%s</div>
+	      <div class="kv"><strong>过期时间 / Expires At</strong>%s</div>
+	    </div>
+	    %s
+	    <h3>后台填写建议 / Admin Fill Hints</h3>
+	    <pre>%s</pre>
+	    <h3>解析后的 OAuth Access Token</h3>
+	    <pre>%s</pre>
+	    <h3>OAuth Token JSON 原文</h3>
+	    <pre class="dark">%s</pre>
+	  </section>
 
-  <section class="panel">
-    <h2>3. ChatGPT Web Session</h2>
-    <p>Open the session endpoint in the browser that is already logged in to ChatGPT, copy the full JSON, then paste it below. Parsing happens only in this local page.</p>
-    <p>
-      <a class="button" href="%s" target="_blank" rel="noreferrer">Open ChatGPT Web Session JSON</a>
-      <button type="button" id="format-web-session">Format JSON</button>
-      <button type="button" id="clear-web-session">Clear</button>
-    </p>
-    <textarea id="web-session-input" spellcheck="false" placeholder="Paste the full JSON from https://chatgpt.com/api/auth/session here"></textarea>
-    <h3>Parsed ChatGPT Web Session</h3>
-    <pre id="web-session-output">No Web session JSON parsed yet.</pre>
-    <h3>OAuth vs Web Token Comparison</h3>
-    <pre id="token-compare-output">Paste Web session JSON to compare client_id, session_id, scope, account, and user fields.</pre>
-  </section>
+	  <section class="panel">
+	    <h2>3. ChatGPT Web Session / 网页会话</h2>
+	    <p>请在已经登录 ChatGPT 的浏览器里打开 session 接口，复制完整 JSON 后粘贴到下面。解析只在这个本地页面里完成，不会提交到后端。</p>
+	    <p>
+	      <a class="button" href="%s" target="_blank" rel="noreferrer">打开 ChatGPT Web Session JSON</a>
+	      <button type="button" id="format-web-session">格式化 JSON / Format JSON</button>
+	      <button type="button" id="clear-web-session">清空</button>
+	    </p>
+	    <textarea id="web-session-input" spellcheck="false" placeholder="在这里粘贴 https://chatgpt.com/api/auth/session 返回的完整 JSON"></textarea>
+	    <h3>解析后的 ChatGPT Web Session</h3>
+	    <pre id="web-session-output">尚未解析 Web session JSON。</pre>
+	    <h3>OAuth 与 Web Token 对比</h3>
+	    <pre id="token-compare-output">粘贴 Web session JSON 后，将对比 client_id、session_id、scope、account 和 user 字段。</pre>
+	  </section>
 
   <script id="oauth-summary-json" type="application/json">%s</script>
   <script>
@@ -1042,8 +1042,8 @@ func renderOAuthDebugPage(w http.ResponseWriter, ctx context.Context, client *ht
   var compareOutput = document.getElementById("token-compare-output");
   var formatButton = document.getElementById("format-web-session");
   var clearButton = document.getElementById("clear-web-session");
-  var emptyOutput = "No Web session JSON parsed yet.";
-  var emptyCompare = "Paste Web session JSON to compare client_id, session_id, scope, account, and user fields.";
+	  var emptyOutput = "尚未解析 Web session JSON。";
+	  var emptyCompare = "粘贴 Web session JSON 后，将对比 client_id、session_id、scope、account 和 user 字段。";
 
   function decodeJWT(token) {
     if (!token || typeof token !== "string") return {};
@@ -1122,12 +1122,12 @@ func renderOAuthDebugPage(w http.ResponseWriter, ctx context.Context, client *ht
       compareOutput.textContent = JSON.stringify({
         oauth_token: compactOAuth(oauthSummary),
         chatgpt_web_token: compactWeb(summary),
-        note: "Different client_id values are normal when one token comes from Codex OAuth and the other comes from ChatGPT Web."
-      }, null, 2);
+	        note: "当一个 token 来自 Codex OAuth，另一个来自 ChatGPT Web 时，client_id 不同是正常现象。"
+	      }, null, 2);
       return session;
     } catch (err) {
-      output.textContent = "Invalid JSON: " + String(err);
-      compareOutput.textContent = "Fix the pasted JSON before comparing.";
+	      output.textContent = "JSON 无效 / Invalid JSON: " + String(err);
+	      compareOutput.textContent = "请先修复粘贴的 JSON，然后再进行对比。";
       return null;
     }
   }
@@ -1353,14 +1353,14 @@ func unsupportedRegionAlert(show bool) string {
 	if !show {
 		return ""
 	}
-	return `<div class="alert">OpenAI token endpoint reported <code>unsupported_country_region_territory</code>. The helper/backend egress country or region is not supported for this OAuth exchange. Configure the helper or gpt2api backend to use a supported-region proxy, then start a new OAuth flow.</div>`
+	return `<div class="alert">OpenAI token endpoint 返回 <code>unsupported_country_region_territory</code>。这表示 helper/backend 当前出口国家或地区不支持本次 OAuth token exchange。请给 helper 或 gpt2api 后端配置可用地区代理，然后重新发起 OAuth 流程。</div>`
 }
 
 func exchangeSection(exchangeJSON string) string {
 	if strings.TrimSpace(exchangeJSON) == "null" || strings.TrimSpace(exchangeJSON) == "" {
 		return ""
 	}
-	return `<h3>Token Endpoint Error</h3><pre>` + html.EscapeString(exchangeJSON) + `</pre>`
+	return `<h3>Token Endpoint 错误</h3><pre>` + html.EscapeString(exchangeJSON) + `</pre>`
 }
 
 func valueOrDash(value string) string {
@@ -1438,7 +1438,7 @@ func unixTimeClaim(claims map[string]any, key string) (time.Time, bool) {
 }
 
 func renderTokenExchangeError(w http.ResponseWriter, ctx context.Context, client *http.Client, err error) {
-	renderOAuthDebugPage(w, ctx, client, http.StatusBadGateway, "Token exchange failed", "The authorization callback reached this local helper, but the token endpoint returned an error.", "", nil, tokenExchangeDebug(err))
+	renderOAuthDebugPage(w, ctx, client, http.StatusBadGateway, "Token exchange failed / Token 兑换失败", "授权回调已经到达本地 helper，但 token endpoint 返回了错误。", "", nil, tokenExchangeDebug(err))
 }
 
 func tokenExchangeDebug(err error) map[string]any {

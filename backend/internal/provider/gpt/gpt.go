@@ -117,16 +117,19 @@ type responseReq struct {
 	Tools             []map[string]any `json:"tools"`
 }
 
+type responseErrorPayload struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+}
+
 type responseCompletedEvent struct {
 	Type     string `json:"type"`
 	Response struct {
-		Output []responseOutputItem `json:"output"`
+		Output []responseOutputItem  `json:"output"`
+		Error  *responseErrorPayload `json:"error,omitempty"`
 	} `json:"response"`
-	Error *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-		Code    string `json:"code"`
-	} `json:"error,omitempty"`
+	Error *responseErrorPayload `json:"error,omitempty"`
 }
 
 type responseOutputItem struct {
@@ -144,7 +147,21 @@ type responseOutputItem struct {
 		B64JSON  string `json:"b64_json"`
 		ImageB64 string `json:"image_b64"`
 		URL      string `json:"url"`
+		Text     string `json:"text"`
 	} `json:"content"`
+}
+
+type codexResponseTrace struct {
+	EventCount             int
+	EventTypes             []string
+	OutputTypes            []string
+	ImageCandidates        int
+	PartialImageCandidates int
+	TextExcerpt            string
+	ErrorMessage           string
+	ErrorType              string
+	ErrorCode              string
+	ResponseStatus         string
 }
 
 // Generate impl。仅支持 KindImage。
@@ -561,23 +578,28 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 		Stage:    "codex.start",
 		Method:   "POST",
 		URL:      url,
-		Meta: map[string]any{
-			"model":          modelCode,
-			"main_model":     mainModel,
-			"tool_model":     toolModel,
-			"size":           size,
-			"count":          count,
-			"action":         action,
-			"ref_count":      len(req.RefAssets),
-			"proxy":          req.ProxyURL != "",
-			"has_toolchoice": true,
-		},
+		Meta:     codexRequestMeta(req, modelCode, mainModel, toolModel, size, action, count, req.ProxyURL != "", true),
 	})
+	lastDiag := ""
+	lastRequestExcerpt := ""
+	lastResponseExcerpt := ""
+	lastMeta := map[string]any{}
 	for i := 0; i < count && len(assets) < count; i++ {
 		attemptBody := body
 		retriedWithoutToolChoice := false
 		for {
 			payload, _ := json.Marshal(attemptBody)
+			requestExcerpt := safeChatGPTCodexRequestExcerpt(payload, 12000)
+			requestMeta := codexRequestMeta(req, modelCode, mainModel, toolModel, size, action, count, req.ProxyURL != "", attemptBody.ToolChoice != nil)
+			lastRequestExcerpt = requestExcerpt
+			logUpstream(ctx, req, provider.UpstreamLogEntry{
+				Provider:       "gpt",
+				Stage:          "codex.request",
+				Method:         "POST",
+				URL:            url,
+				RequestExcerpt: requestExcerpt,
+				Meta:           requestMeta,
+			})
 			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 			if err != nil {
 				return nil, err
@@ -590,6 +612,7 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 				httpReq.Header.Set("Originator", "codex-tui")
 				httpReq.Header.Set("Connection", "Keep-Alive")
 			}
+			attemptStart := time.Now()
 			resp, err := client.Do(httpReq)
 			if err != nil {
 				logUpstream(ctx, req, provider.UpstreamLogEntry{
@@ -597,21 +620,20 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 					Stage:          "codex.request",
 					Method:         "POST",
 					URL:            url,
-					RequestExcerpt: snippet(payload, 600),
+					DurationMs:     time.Since(attemptStart).Milliseconds(),
+					RequestExcerpt: requestExcerpt,
 					Error:          err.Error(),
-					Meta: map[string]any{
-						"model":      modelCode,
-						"size":       size,
-						"count":      count,
-						"tool_model": toolModel,
-						"action":     action,
-					},
+					Meta:           requestMeta,
 				})
 				return nil, fmt.Errorf("gpt image2 http: %w", err)
 			}
+			durationMs := time.Since(attemptStart).Milliseconds()
 			if resp.StatusCode >= 400 {
 				raw, _ := io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
+				dumpMeta := dumpChatGPTCodexResponse(ctx, req, "codex.response", http.MethodPost, url, resp, raw, true)
+				responseExcerpt := safeChatGPTCodexResponseExcerpt(raw, 12000)
+				responseMeta := mergeLogMeta(requestMeta, dumpMeta)
 				if retriedWithoutToolChoice {
 					logUpstream(ctx, req, provider.UpstreamLogEntry{
 						Provider:        "gpt",
@@ -619,15 +641,10 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 						Method:          "POST",
 						URL:             url,
 						StatusCode:      resp.StatusCode,
-						RequestExcerpt:  snippet(payload, 600),
-						ResponseExcerpt: snippet(raw, 600),
-						Meta: map[string]any{
-							"model":      modelCode,
-							"size":       size,
-							"count":      count,
-							"tool_model": toolModel,
-							"action":     action,
-						},
+						DurationMs:      durationMs,
+						RequestExcerpt:  requestExcerpt,
+						ResponseExcerpt: responseExcerpt,
+						Meta:            responseMeta,
 					})
 				}
 				if !retriedWithoutToolChoice && shouldRetryImage2WithoutToolChoice(raw) {
@@ -637,72 +654,83 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 						Method:          "POST",
 						URL:             url,
 						StatusCode:      resp.StatusCode,
-						RequestExcerpt:  snippet(payload, 600),
-						ResponseExcerpt: snippet(raw, 600),
-						Meta: map[string]any{
-							"reason": "tool_choice_fallback",
-						},
+						DurationMs:      durationMs,
+						RequestExcerpt:  requestExcerpt,
+						ResponseExcerpt: responseExcerpt,
+						Meta:            mergeLogMeta(responseMeta, map[string]any{"reason": "tool_choice_fallback"}),
 					})
 					attemptBody.ToolChoice = nil
 					retriedWithoutToolChoice = true
 					continue
 				}
+				lastDiag = fmt.Sprintf("gpt image2 codex HTTP %d: %s", resp.StatusCode, snippet([]byte(responseExcerpt), 320))
+				lastResponseExcerpt = responseExcerpt
+				lastMeta = responseMeta
 				logUpstream(ctx, req, provider.UpstreamLogEntry{
 					Provider:        "gpt",
 					Stage:           "codex.failed",
 					Method:          "POST",
 					URL:             url,
 					StatusCode:      resp.StatusCode,
-					RequestExcerpt:  snippet(payload, 600),
-					ResponseExcerpt: snippet(raw, 600),
-					Meta: map[string]any{
-						"model":      modelCode,
-						"size":       size,
-						"count":      count,
-						"tool_model": toolModel,
-						"action":     action,
-					},
+					DurationMs:      durationMs,
+					RequestExcerpt:  requestExcerpt,
+					ResponseExcerpt: responseExcerpt,
+					Error:           lastDiag,
+					Meta:            responseMeta,
 				})
-				return nil, fmt.Errorf("gpt image2 %d: %s", resp.StatusCode, snippet(raw, 320))
+				return nil, codexProviderError(lastDiag)
 			}
-			completed, err := parseCompletedResponse(resp.Body)
+			raw, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			dumpMeta := dumpChatGPTCodexResponse(ctx, req, "codex.response", http.MethodPost, url, resp, raw, true)
+			completed, trace, err := parseCompletedResponseWithTrace(bytes.NewReader(raw))
+			responseMeta := mergeLogMeta(requestMeta, dumpMeta, codexTraceMeta(trace))
+			responseExcerpt := codexResponseExcerpt(raw, trace)
+			lastResponseExcerpt = responseExcerpt
+			lastMeta = responseMeta
+			logUpstream(ctx, req, provider.UpstreamLogEntry{
+				Provider:        "gpt",
+				Stage:           "codex.response",
+				Method:          "POST",
+				URL:             url,
+				StatusCode:      resp.StatusCode,
+				DurationMs:      durationMs,
+				RequestExcerpt:  requestExcerpt,
+				ResponseExcerpt: responseExcerpt,
+				Meta:            responseMeta,
+			})
 			if err != nil {
 				logUpstream(ctx, req, provider.UpstreamLogEntry{
 					Provider:       "gpt",
 					Stage:          "codex.decode",
 					Method:         "POST",
 					URL:            url,
-					RequestExcerpt: snippet(payload, 600),
+					StatusCode:     resp.StatusCode,
+					DurationMs:     durationMs,
+					RequestExcerpt: requestExcerpt,
 					Error:          err.Error(),
-					Meta: map[string]any{
-						"model":      modelCode,
-						"size":       size,
-						"count":      count,
-						"tool_model": toolModel,
-						"action":     action,
-					},
+					Meta:           responseMeta,
 				})
 				return nil, err
 			}
-			if completed.Error != nil && completed.Error.Message != "" {
+			if errPayload := completedResponseError(completed); errPayload != nil && (errPayload.Message != "" || errPayload.Code != "" || errPayload.Type != "") {
+				failureMessage := codexNoImageFailureMessage(completed, trace)
+				lastDiag = failureMessage
 				logUpstream(ctx, req, provider.UpstreamLogEntry{
 					Provider:        "gpt",
 					Stage:           "codex.failed",
 					Method:          "POST",
 					URL:             url,
-					RequestExcerpt:  snippet(payload, 600),
-					ResponseExcerpt: completed.Error.Message,
-					Meta: map[string]any{
-						"model":      modelCode,
-						"size":       size,
-						"count":      count,
-						"tool_model": toolModel,
-						"action":     action,
-					},
+					StatusCode:      resp.StatusCode,
+					DurationMs:      durationMs,
+					RequestExcerpt:  requestExcerpt,
+					ResponseExcerpt: failureMessage,
+					Error:           failureMessage,
+					Meta:            responseMeta,
 				})
-				return nil, fmt.Errorf("gpt image2: %s", completed.Error.Message)
+				return nil, codexProviderError(failureMessage)
 			}
+			attemptAssetsBefore := len(assets)
 			for _, out := range completed.Response.Output {
 				imageData, imageURL := outputImagePayload(out)
 				if out.Type != "image_generation_call" && imageData == "" && imageURL == "" {
@@ -729,54 +757,64 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 					Stage:           "codex.asset",
 					Method:          "POST",
 					URL:             url,
-					RequestExcerpt:  snippet(payload, 600),
-					ResponseExcerpt: assetURL,
-					Meta: map[string]any{
+					StatusCode:      resp.StatusCode,
+					DurationMs:      durationMs,
+					RequestExcerpt:  requestExcerpt,
+					ResponseExcerpt: safeChatGPTCodexResponseExcerpt([]byte(assetURL), 600),
+					Meta: mergeLogMeta(requestMeta, map[string]any{
 						"model":       modelCode,
 						"size":        size,
 						"count":       count,
 						"tool_model":  toolModel,
 						"action":      action,
 						"asset_index": len(assets),
-					},
+					}),
 				})
 				if len(assets) >= count {
 					break
 				}
 			}
+			if len(assets) == attemptAssetsBefore {
+				lastDiag = codexNoImageFailureMessage(completed, trace)
+			}
 			break
 		}
 	}
 	if len(assets) == 0 {
+		if lastDiag == "" {
+			lastDiag = "gpt image2 codex returned 0 image"
+		}
+		if lastResponseExcerpt == "" {
+			lastResponseExcerpt = lastDiag
+		}
+		if len(lastMeta) == 0 {
+			lastMeta = codexRequestMeta(req, modelCode, mainModel, toolModel, size, action, count, req.ProxyURL != "", true)
+		}
 		logUpstream(ctx, req, provider.UpstreamLogEntry{
 			Provider:        "gpt",
 			Stage:           "codex.failed",
 			Method:          "POST",
 			URL:             url,
-			ResponseExcerpt: "gpt image2 returned 0 image",
-			Meta: map[string]any{
-				"model":      modelCode,
-				"size":       size,
-				"count":      count,
-				"tool_model": toolModel,
-				"action":     action,
-			},
+			RequestExcerpt:  lastRequestExcerpt,
+			ResponseExcerpt: lastResponseExcerpt,
+			Error:           lastDiag,
+			Meta:            lastMeta,
 		})
-		return nil, fmt.Errorf("gpt image2 returned 0 image")
+		return nil, codexProviderError(lastDiag)
 	}
 	logUpstream(ctx, req, provider.UpstreamLogEntry{
 		Provider: "gpt",
 		Stage:    "codex.success",
 		Method:   "POST",
 		URL:      url,
-		Meta: map[string]any{
+		Meta: mergeLogMeta(codexRequestMeta(req, modelCode, mainModel, toolModel, size, action, count, req.ProxyURL != "", true), map[string]any{
 			"model":      modelCode,
 			"size":       size,
 			"count":      count,
 			"tool_model": toolModel,
 			"action":     action,
 			"assets":     len(assets),
-		},
+		}),
 	})
 	return &provider.Result{TaskID: req.TaskID, Assets: assets, Latency: time.Since(start)}, nil
 }
@@ -1096,7 +1134,9 @@ func (p *Provider) webConversationImageIDs(ctx context.Context, req *provider.Re
 		return nil, nil, nil, newWebImageRejectionError(conversationID, rejection)
 	}
 	fileIDs, sedimentIDs := extractWebImageToolIDs(raw)
-	_, _, _, directURLs := extractWebImageIDs(string(raw))
+	_, rawFileIDs, rawSedimentIDs, directURLs := extractWebImageIDs(string(raw))
+	addUniqueString(&fileIDs, rawFileIDs...)
+	addUniqueString(&sedimentIDs, rawSedimentIDs...)
 	fileIDs, sedimentIDs, directURLs = filterWebGeneratedAssetIDs(fileIDs, sedimentIDs, directURLs, refs)
 	return fileIDs, sedimentIDs, directURLs, nil
 }
@@ -1180,6 +1220,8 @@ func (p *Provider) webResolveImageURLs(ctx context.Context, req *provider.Reques
 		}
 		if u := p.webDownloadURL(ctx, req, client, base, fp, token, path); u != "" {
 			out = append(out, u)
+		} else {
+			logWebAssetURLMiss(ctx, req, base+path, id, "file")
 		}
 	}
 	if conversationID == "" {
@@ -1190,11 +1232,28 @@ func (p *Provider) webResolveImageURLs(ctx context.Context, req *provider.Reques
 			continue
 		}
 		seen["sed:"+id] = true
-		if u := p.webDownloadURL(ctx, req, client, base, fp, token, "/backend-api/conversation/"+conversationID+"/attachment/"+id+"/download"); u != "" {
+		path := "/backend-api/conversation/" + conversationID + "/attachment/" + id + "/download"
+		if u := p.webDownloadURL(ctx, req, client, base, fp, token, path); u != "" {
 			out = append(out, u)
+		} else {
+			logWebAssetURLMiss(ctx, req, base+path, id, "sediment")
 		}
 	}
 	return out
+}
+
+func logWebAssetURLMiss(ctx context.Context, req *provider.Request, targetURL, assetID, assetType string) {
+	logUpstream(ctx, req, provider.UpstreamLogEntry{
+		Provider: "gpt",
+		Stage:    "web.asset_url",
+		Method:   "GET",
+		URL:      sanitizeDiagURL(targetURL),
+		Error:    "empty download url",
+		Meta: map[string]any{
+			"asset_id":   assetID,
+			"asset_type": assetType,
+		},
+	})
 }
 
 func filterWebGeneratedAssetIDs(fileIDs, sedimentIDs, directURLs []string, refs []webUploadMeta) ([]string, []string, []string) {
@@ -2039,13 +2098,18 @@ func extractWebImageIDs(payload string) (string, []string, []string, []string) {
 		conversationID = m[1]
 	}
 	var fileIDs, sedimentIDs, directURLs []string
-	for _, id := range webFileIDRe.FindAllString(payload, -1) {
-		addUniqueString(&fileIDs, id)
-	}
+	sedimentSet := map[string]bool{}
 	for _, m := range webSedimentIDRe.FindAllStringSubmatch(payload, -1) {
 		if len(m) > 1 {
 			addUniqueString(&sedimentIDs, m[1])
+			sedimentSet[m[1]] = true
 		}
+	}
+	for _, id := range webFileIDRe.FindAllString(payload, -1) {
+		if sedimentSet[id] {
+			continue
+		}
+		addUniqueString(&fileIDs, id)
 	}
 	for _, raw := range webAssetURLRe.FindAllString(payload, -1) {
 		u := strings.ReplaceAll(raw, `\/`, `/`)
@@ -2113,7 +2177,10 @@ func isWebImageAssetMessage(msg map[string]any) bool {
 		taskType = strings.ToLower(strings.TrimSpace(fmt.Sprint(metadata["task_type"])))
 	}
 	if taskType != "" && !strings.Contains(taskType, "image") && !strings.Contains(taskType, "picture") {
-		return false
+		return containsWebAssetPointer(content)
+	}
+	if containsWebAssetPointer(content) {
+		return true
 	}
 	return strings.Contains(contentType, "text") || strings.Contains(contentType, "image")
 }
@@ -2141,7 +2208,31 @@ func walkWebAssetPointers(v any, fileIDs, sedimentIDs *[]string) {
 	}
 }
 
+func containsWebAssetPointer(v any) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		if ptr := strings.TrimSpace(fmt.Sprint(t["asset_pointer"])); ptr != "" && isWebAssetPointer(ptr) {
+			return true
+		}
+		for _, val := range t {
+			if containsWebAssetPointer(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, val := range t {
+			if containsWebAssetPointer(val) {
+				return true
+			}
+		}
+	case string:
+		return isWebAssetPointer(t) || strings.Contains(t, "sediment://") || strings.Contains(t, "file-service://")
+	}
+	return false
+}
+
 func addWebAssetPointer(ptr string, fileIDs, sedimentIDs *[]string) {
+	ptr = strings.TrimSpace(ptr)
 	switch {
 	case strings.HasPrefix(ptr, "file-service://"):
 		id := strings.TrimPrefix(ptr, "file-service://")
@@ -2154,6 +2245,11 @@ func addWebAssetPointer(ptr string, fileIDs, sedimentIDs *[]string) {
 			addUniqueString(sedimentIDs, id)
 		}
 	}
+}
+
+func isWebAssetPointer(ptr string) bool {
+	ptr = strings.TrimSpace(ptr)
+	return strings.HasPrefix(ptr, "file-service://") || strings.HasPrefix(ptr, "sediment://")
 }
 
 func extractWebAssistantText(payload string) string {
@@ -2464,11 +2560,12 @@ func sanitizeDiagURL(rawURL string) string {
 }
 
 var (
-	chatGPTWebSecretFieldRe = regexp.MustCompile(`(?i)("(?:(?:access|refresh|id|csrf|proof|so|oauth)_?token|token|cookie|set-cookie|authorization|download_url|upload_url|signed_url)"\s*:\s*")[^"]+(")`)
-	chatGPTWebBearerRe      = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]+`)
-	chatGPTWebSKRe          = regexp.MustCompile(`sk-[A-Za-z0-9_-]{16,}`)
-	chatGPTWebDataURLRe     = regexp.MustCompile(`data:[^;,]+;base64,[A-Za-z0-9+/=_-]+`)
-	chatGPTWebURLRe         = regexp.MustCompile(`https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
+	chatGPTWebSecretFieldRe       = regexp.MustCompile(`(?i)("(?:(?:access|refresh|id|csrf|proof|so|oauth)_?token|token|cookie|set-cookie|authorization|download_url|upload_url|signed_url|image_url)"\s*:\s*")[^"]+(")`)
+	chatGPTWebBearerRe            = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]+`)
+	chatGPTWebSKRe                = regexp.MustCompile(`sk-[A-Za-z0-9_-]{16,}`)
+	chatGPTWebDataURLRe           = regexp.MustCompile(`data:[^;,]+;base64,[A-Za-z0-9+/=_-]+`)
+	chatGPTImageBase64JSONFieldRe = regexp.MustCompile(`(?i)("(?:(?:b64_json|image_b64|partial_image_b64|result))"\s*:\s*")[A-Za-z0-9+/=_-]{32,}(")`)
+	chatGPTWebURLRe               = regexp.MustCompile(`https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
 )
 
 func logChatGPTWebResponse(ctx context.Context, req *provider.Request, stage, method, targetURL string, resp *http.Response, raw []byte) map[string]any {
@@ -2557,6 +2654,52 @@ func dumpChatGPTWebResponse(ctx context.Context, req *provider.Request, stage, m
 	return meta
 }
 
+func dumpChatGPTCodexResponse(ctx context.Context, req *provider.Request, stage, method, targetURL string, resp *http.Response, raw []byte, writeBody bool) map[string]any {
+	sum := sha256.Sum256(raw)
+	meta := map[string]any{
+		"response_bytes":   len(raw),
+		"response_sha256":  hex.EncodeToString(sum[:]),
+		"response_excerpt": safeChatGPTCodexResponseExcerpt(raw, 500),
+	}
+	if resp != nil {
+		addHeaderMeta(meta, resp.Header, "content_type", "Content-Type")
+	}
+	if !writeBody || strings.EqualFold(strings.TrimSpace(os.Getenv("KLEIN_GPT_CODEX_RESPONSE_DUMP")), "off") {
+		return meta
+	}
+	root := chatGPTCodexResponseLogRoot()
+	taskID := "no-task"
+	if req != nil && strings.TrimSpace(req.TaskID) != "" {
+		taskID = req.TaskID
+	}
+	dir := filepath.Join(root, safeChatGPTWebPathSegment(taskID))
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		meta["response_dump_error"] = err.Error()
+		return meta
+	}
+	ext := "txt"
+	if resp != nil {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(ct, "json") {
+			ext = "json"
+		} else if strings.Contains(ct, "event-stream") {
+			ext = "sse"
+		} else if strings.Contains(ct, "html") {
+			ext = "html"
+		}
+	}
+	name := fmt.Sprintf("%s_%s.%s", time.Now().UTC().Format("20060102T150405.000000000Z"), safeChatGPTWebPathSegment(stage), ext)
+	file := filepath.Join(dir, name)
+	body := []byte(redactChatGPTCodexResponse(string(raw)))
+	header := fmt.Sprintf("stage=%s\nmethod=%s\nurl=%s\nstatus=%d\nbytes=%d\nsha256=%s\n\n", stage, method, sanitizeDiagURL(targetURL), statusCode(resp), len(raw), meta["response_sha256"])
+	if err := os.WriteFile(file, append([]byte(header), body...), 0644); err != nil {
+		meta["response_dump_error"] = err.Error()
+		return meta
+	}
+	meta["response_dump_file"] = file
+	return meta
+}
+
 func addResponseDumpMeta(dst map[string]any, src map[string]any) {
 	if dst == nil {
 		return
@@ -2581,6 +2724,16 @@ func chatGPTWebResponseLogRoot() string {
 		return filepath.Join(dir, "chatgpt-web")
 	}
 	return "/app/logs/chatgpt-web"
+}
+
+func chatGPTCodexResponseLogRoot() string {
+	if dir := strings.TrimSpace(os.Getenv("KLEIN_GPT_CODEX_RESPONSE_LOG_DIR")); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("KLEIN_LOG_DIR")); dir != "" {
+		return filepath.Join(dir, "chatgpt-codex")
+	}
+	return "/app/logs/chatgpt-codex"
 }
 
 func safeChatGPTWebPathSegment(s string) string {
@@ -2613,15 +2766,28 @@ func safeChatGPTWebResponseExcerpt(raw []byte, n int) string {
 	return snippet([]byte(redactChatGPTWebResponse(string(raw))), n)
 }
 
+func safeChatGPTCodexRequestExcerpt(raw []byte, n int) string {
+	return snippet([]byte(redactChatGPTCodexResponse(string(raw))), n)
+}
+
+func safeChatGPTCodexResponseExcerpt(raw []byte, n int) string {
+	return snippet([]byte(redactChatGPTCodexResponse(string(raw))), n)
+}
+
 func redactChatGPTWebResponse(s string) string {
 	s = chatGPTWebSecretFieldRe.ReplaceAllString(s, `${1}<redacted>${2}`)
 	s = chatGPTWebBearerRe.ReplaceAllString(s, "Bearer <redacted>")
 	s = chatGPTWebSKRe.ReplaceAllString(s, "sk-<redacted>")
 	s = chatGPTWebDataURLRe.ReplaceAllString(s, "data:<redacted>")
+	s = chatGPTImageBase64JSONFieldRe.ReplaceAllString(s, `${1}<redacted_base64>${2}`)
 	s = chatGPTWebURLRe.ReplaceAllStringFunc(s, func(rawURL string) string {
 		return sanitizeDiagURL(rawURL)
 	})
 	return s
+}
+
+func redactChatGPTCodexResponse(s string) string {
+	return redactChatGPTWebResponse(s)
 }
 
 func shouldUseWebDownloadHeaders(base, rawURL string) bool {
@@ -2815,12 +2981,18 @@ func outputImagePayload(out responseOutputItem) (string, string) {
 }
 
 func parseCompletedResponse(r io.Reader) (*responseCompletedEvent, error) {
+	completed, _, err := parseCompletedResponseWithTrace(r)
+	return completed, err
+}
+
+func parseCompletedResponseWithTrace(r io.Reader) (*responseCompletedEvent, codexResponseTrace, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	var dataLines []string
 	var last *responseCompletedEvent
 	var outputItems []responseOutputItem
 	var partialItems []responseOutputItem
+	var trace codexResponseTrace
 	flush := func() error {
 		if len(dataLines) == 0 {
 			return nil
@@ -2848,6 +3020,7 @@ func parseCompletedResponse(r io.Reader) (*responseCompletedEvent, error) {
 		if err != nil && len(ev.Response.Output) == 0 && direct.Item.Type == "" {
 			return err
 		}
+		recordCodexTraceEvent(data, &trace, ev, direct.Output, direct.Item)
 		switch ev.Type {
 		case "response.output_item.done":
 			if direct.Item.Type != "" {
@@ -2864,9 +3037,10 @@ func parseCompletedResponse(r io.Reader) (*responseCompletedEvent, error) {
 					Result:       partial.PartialB64,
 					OutputFormat: partial.OutputFormat,
 				})
+				trace.PartialImageCandidates++
 			}
 		}
-		if ev.Type == "response.completed" || len(ev.Response.Output) > 0 || ev.Error != nil {
+		if ev.Type == "response.completed" || len(ev.Response.Output) > 0 || ev.Error != nil || ev.Response.Error != nil {
 			last = &ev
 		}
 		return nil
@@ -2875,7 +3049,7 @@ func parseCompletedResponse(r io.Reader) (*responseCompletedEvent, error) {
 		line := scanner.Text()
 		if line == "" {
 			if err := flush(); err != nil {
-				return nil, fmt.Errorf("gpt image2 stream decode: %w", err)
+				return nil, trace, fmt.Errorf("gpt image2 stream decode: %w", err)
 			}
 			continue
 		}
@@ -2884,10 +3058,10 @@ func parseCompletedResponse(r io.Reader) (*responseCompletedEvent, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("gpt image2 stream read: %w", err)
+		return nil, trace, fmt.Errorf("gpt image2 stream read: %w", err)
 	}
 	if err := flush(); err != nil {
-		return nil, fmt.Errorf("gpt image2 stream decode: %w", err)
+		return nil, trace, fmt.Errorf("gpt image2 stream decode: %w", err)
 	}
 	if last == nil {
 		last = &responseCompletedEvent{Type: "response.completed"}
@@ -2898,7 +3072,404 @@ func parseCompletedResponse(r io.Reader) (*responseCompletedEvent, error) {
 	if len(last.Response.Output) == 0 && len(partialItems) > 0 {
 		last.Response.Output = partialItems
 	}
-	return last, nil
+	if finalCandidates := countCodexImageCandidates(last.Response.Output); finalCandidates > 0 {
+		trace.ImageCandidates = finalCandidates
+	} else if trace.ImageCandidates == 0 {
+		trace.ImageCandidates = countCodexImageCandidates(last.Response.Output)
+	}
+	if errPayload := completedResponseError(last); errPayload != nil && trace.ErrorMessage == "" {
+		trace.ErrorMessage = strings.TrimSpace(errPayload.Message)
+		trace.ErrorType = strings.TrimSpace(errPayload.Type)
+		trace.ErrorCode = strings.TrimSpace(errPayload.Code)
+	}
+	trace.TextExcerpt = normalizeTraceExcerpt(trace.TextExcerpt, 1200)
+	return last, trace, nil
+}
+
+func recordCodexTraceEvent(data string, trace *codexResponseTrace, ev responseCompletedEvent, directOutput []responseOutputItem, directItem responseOutputItem) {
+	if trace == nil {
+		return
+	}
+	trace.EventCount++
+	var v any
+	if err := json.Unmarshal([]byte(data), &v); err == nil {
+		if typ := strings.TrimSpace(jsonStringByKey(v, "type")); typ != "" {
+			addUniqueString(&trace.EventTypes, typ)
+		}
+		if status := strings.TrimSpace(jsonStringByKey(v, "status")); status != "" {
+			trace.ResponseStatus = status
+		}
+		if msg, typ, code := firstCodexError(v); msg != "" || typ != "" || code != "" {
+			if msg != "" {
+				trace.ErrorMessage = normalizeTraceExcerpt(msg, 1200)
+			}
+			if typ != "" {
+				trace.ErrorType = typ
+			}
+			if code != "" {
+				trace.ErrorCode = code
+			}
+		}
+		var texts []string
+		collectCodexTraceTexts(v, "", &texts)
+		if len(texts) > 0 {
+			trace.TextExcerpt = appendTraceText(trace.TextExcerpt, strings.Join(texts, " "))
+		}
+	}
+	if ev.Type != "" {
+		addUniqueString(&trace.EventTypes, ev.Type)
+	}
+	recordCodexOutputTrace(trace, ev.Response.Output)
+	recordCodexOutputTrace(trace, directOutput)
+	if directItem.Type != "" {
+		recordCodexOutputTrace(trace, []responseOutputItem{directItem})
+	}
+	if errPayload := completedResponseError(&ev); errPayload != nil {
+		if errPayload.Message != "" {
+			trace.ErrorMessage = normalizeTraceExcerpt(errPayload.Message, 1200)
+		}
+		if errPayload.Type != "" {
+			trace.ErrorType = errPayload.Type
+		}
+		if errPayload.Code != "" {
+			trace.ErrorCode = errPayload.Code
+		}
+	}
+}
+
+func recordCodexOutputTrace(trace *codexResponseTrace, items []responseOutputItem) {
+	if trace == nil {
+		return
+	}
+	for _, item := range items {
+		if item.Type != "" {
+			addUniqueString(&trace.OutputTypes, item.Type)
+		}
+		if codexOutputHasImage(item) {
+			trace.ImageCandidates++
+		}
+		for _, content := range item.Content {
+			if content.Type != "" {
+				addUniqueString(&trace.OutputTypes, content.Type)
+			}
+			if strings.TrimSpace(content.Text) != "" {
+				trace.TextExcerpt = appendTraceText(trace.TextExcerpt, content.Text)
+			}
+		}
+	}
+}
+
+func codexOutputHasImage(out responseOutputItem) bool {
+	if out.Type == "image_generation_call" {
+		return true
+	}
+	imageData, imageURL := outputImagePayload(out)
+	return imageData != "" || imageURL != ""
+}
+
+func countCodexImageCandidates(items []responseOutputItem) int {
+	count := 0
+	for _, item := range items {
+		if codexOutputHasImage(item) {
+			count++
+		}
+	}
+	return count
+}
+
+func completedResponseError(ev *responseCompletedEvent) *responseErrorPayload {
+	if ev == nil {
+		return nil
+	}
+	if ev.Error != nil && (ev.Error.Message != "" || ev.Error.Type != "" || ev.Error.Code != "") {
+		return ev.Error
+	}
+	if ev.Response.Error != nil && (ev.Response.Error.Message != "" || ev.Response.Error.Type != "" || ev.Response.Error.Code != "") {
+		return ev.Response.Error
+	}
+	return nil
+}
+
+func firstCodexError(v any) (message, typ, code string) {
+	switch t := v.(type) {
+	case map[string]any:
+		if errVal, ok := t["error"]; ok {
+			if msg, et, ec := codexErrorFields(errVal); msg != "" || et != "" || ec != "" {
+				return msg, et, ec
+			}
+		}
+		for _, val := range t {
+			if msg, et, ec := firstCodexError(val); msg != "" || et != "" || ec != "" {
+				return msg, et, ec
+			}
+		}
+	case []any:
+		for _, val := range t {
+			if msg, et, ec := firstCodexError(val); msg != "" || et != "" || ec != "" {
+				return msg, et, ec
+			}
+		}
+	}
+	return "", "", ""
+}
+
+func codexErrorFields(v any) (message, typ, code string) {
+	switch t := v.(type) {
+	case map[string]any:
+		message = strings.TrimSpace(fmt.Sprint(t["message"]))
+		typ = strings.TrimSpace(fmt.Sprint(t["type"]))
+		code = strings.TrimSpace(fmt.Sprint(t["code"]))
+	case string:
+		message = strings.TrimSpace(t)
+	}
+	if message == "<nil>" {
+		message = ""
+	}
+	if typ == "<nil>" {
+		typ = ""
+	}
+	if code == "<nil>" {
+		code = ""
+	}
+	return message, typ, code
+}
+
+func jsonStringByKey(v any, key string) string {
+	switch t := v.(type) {
+	case map[string]any:
+		if val, ok := t[key]; ok {
+			if s, ok := val.(string); ok {
+				return strings.TrimSpace(s)
+			}
+		}
+	case []any:
+		for _, val := range t {
+			if s := jsonStringByKey(val, key); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func collectCodexTraceTexts(v any, key string, out *[]string) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			collectCodexTraceTexts(val, strings.ToLower(strings.TrimSpace(k)), out)
+		}
+	case []any:
+		for _, val := range t {
+			collectCodexTraceTexts(val, key, out)
+		}
+	case string:
+		if !isCodexTextKey(key) {
+			return
+		}
+		text := normalizeTraceExcerpt(t, 600)
+		if text != "" {
+			*out = append(*out, text)
+		}
+	}
+}
+
+func isCodexTextKey(key string) bool {
+	switch key {
+	case "text", "output_text", "message", "summary":
+		return true
+	default:
+		return false
+	}
+}
+
+func appendTraceText(base, next string) string {
+	next = normalizeTraceExcerpt(next, 600)
+	if next == "" {
+		return normalizeTraceExcerpt(base, 1200)
+	}
+	base = normalizeTraceExcerpt(base, 1200)
+	if base == "" {
+		return next
+	}
+	if strings.Contains(base, next) {
+		return base
+	}
+	return normalizeTraceExcerpt(base+" "+next, 1200)
+}
+
+func normalizeTraceExcerpt(s string, limit int) string {
+	s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+	if s == "" {
+		return ""
+	}
+	return snippet([]byte(s), limit)
+}
+
+func codexRequestMeta(req *provider.Request, modelCode, mainModel, toolModel, size, action string, count int, proxy bool, hasToolChoice bool) map[string]any {
+	refCount := 0
+	quality := ""
+	if req != nil {
+		refCount = len(req.RefAssets)
+		quality = imageQuality(req.Params)
+	}
+	meta := map[string]any{
+		"model":          modelCode,
+		"main_model":     mainModel,
+		"tool_model":     toolModel,
+		"size":           size,
+		"count":          count,
+		"action":         action,
+		"ref_count":      refCount,
+		"proxy":          proxy,
+		"has_toolchoice": hasToolChoice,
+		"oauth_client":   "codex",
+	}
+	if quality != "" {
+		meta["quality"] = quality
+	}
+	addCodexAccountMeta(meta, req)
+	return meta
+}
+
+func addCodexAccountMeta(meta map[string]any, req *provider.Request) {
+	if meta == nil || req == nil || req.Account == nil {
+		return
+	}
+	meta["account_id"] = req.Account.ID
+	if req.Account.OAuthMeta == nil || strings.TrimSpace(*req.Account.OAuthMeta) == "" {
+		return
+	}
+	var raw map[string]any
+	dec := json.NewDecoder(strings.NewReader(*req.Account.OAuthMeta))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil {
+		return
+	}
+	if remaining, ok := codexMetaInt(raw, "image_quota_remaining"); ok {
+		meta["image_quota_remaining"] = remaining
+	}
+	if total, ok := codexMetaInt(raw, "image_quota_total"); ok {
+		meta["image_quota_total"] = total
+	}
+}
+
+func codexMetaInt(meta map[string]any, key string) (int, bool) {
+	switch v := meta[key].(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case float64:
+		return int(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return int(n), err == nil
+	default:
+		return 0, false
+	}
+}
+
+func codexTraceMeta(trace codexResponseTrace) map[string]any {
+	meta := map[string]any{
+		"event_count":      trace.EventCount,
+		"event_types":      trace.EventTypes,
+		"output_types":     trace.OutputTypes,
+		"image_candidates": trace.ImageCandidates,
+	}
+	if trace.PartialImageCandidates > 0 {
+		meta["partial_image_candidates"] = trace.PartialImageCandidates
+	}
+	if trace.TextExcerpt != "" {
+		meta["text_excerpt"] = trace.TextExcerpt
+	}
+	if trace.ErrorMessage != "" {
+		meta["error_message"] = trace.ErrorMessage
+	}
+	if trace.ErrorType != "" {
+		meta["error_type"] = trace.ErrorType
+	}
+	if trace.ErrorCode != "" {
+		meta["error_code"] = trace.ErrorCode
+	}
+	if trace.ResponseStatus != "" {
+		meta["response_status"] = trace.ResponseStatus
+	}
+	return meta
+}
+
+func mergeLogMeta(parts ...map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, part := range parts {
+		for k, v := range part {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func codexResponseExcerpt(raw []byte, trace codexResponseTrace) string {
+	if trace.ErrorMessage != "" {
+		return trace.ErrorMessage
+	}
+	if trace.TextExcerpt != "" {
+		return trace.TextExcerpt
+	}
+	return safeChatGPTCodexResponseExcerpt(raw, 12000)
+}
+
+func codexImageLimitFailure(text string) (string, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", false
+	}
+	if rejection, ok := detectChatGPTImageRejectionText(text); ok && rejection.Category == "image_limit" {
+		return fmt.Sprintf("gpt image2 codex image_limit: %s", rejection.Excerpt), true
+	}
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "usage_limit_reached") || strings.Contains(lower, "image_limit") {
+		return fmt.Sprintf("gpt image2 codex image_limit: %s", snippet([]byte(text), 220)), true
+	}
+	return "", false
+}
+
+func codexNoImageFailureMessage(completed *responseCompletedEvent, trace codexResponseTrace) string {
+	if errPayload := completedResponseError(completed); errPayload != nil {
+		errText := strings.TrimSpace(strings.Join([]string{errPayload.Code, errPayload.Type, errPayload.Message}, " "))
+		if msg, ok := codexImageLimitFailure(errText); ok {
+			return msg
+		}
+		if errPayload.Message != "" {
+			return fmt.Sprintf("gpt image2 codex error: %s", normalizeTraceExcerpt(errText, 320))
+		}
+	}
+	if msg, ok := codexImageLimitFailure(trace.TextExcerpt); ok {
+		return msg
+	}
+	if msg, ok := codexImageLimitFailure(trace.ErrorMessage); ok {
+		return msg
+	}
+	if trace.TextExcerpt != "" {
+		return fmt.Sprintf("gpt image2 codex returned text instead of image: %s", snippet([]byte(trace.TextExcerpt), 320))
+	}
+	if trace.ErrorMessage != "" {
+		return fmt.Sprintf("gpt image2 codex error: %s", snippet([]byte(trace.ErrorMessage), 320))
+	}
+	diag := fmt.Sprintf("events=%d event_types=%s output_types=%s image_candidates=%d", trace.EventCount, strings.Join(trace.EventTypes, ","), strings.Join(trace.OutputTypes, ","), trace.ImageCandidates)
+	return "gpt image2 codex returned 0 image (" + diag + ")"
+}
+
+func codexProviderError(message string) error {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		message = "gpt image2 codex returned 0 image"
+	}
+	if strings.Contains(strings.ToLower(message), "gpt image2 codex image_limit") {
+		return fmt.Errorf("%s: %s", provider.ErrorCodeChatGPTCodexImageLimit, message)
+	}
+	if msg, ok := codexImageLimitFailure(message); ok {
+		return fmt.Errorf("%s: %s", provider.ErrorCodeChatGPTCodexImageLimit, msg)
+	}
+	return errors.New(message)
 }
 
 func mimeForImageFormat(format string) string {

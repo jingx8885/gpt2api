@@ -28,6 +28,7 @@ dist/
 
 # Local operation artifacts
 backend/img/
+/log/
 storage/
 sub2api-account-*.json
 scripts/deploy_web_fix.py

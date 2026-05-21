@@ -72,6 +72,14 @@ cd deploy && docker compose -f docker-compose.dev.yml up -d
 - OpenAI 兼容接口的真实路由以 `backend/internal/router/openai.go` 为准：`/v1/models`、`/v1/chat/completions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/video/generations`，以及 `/v1/videos/generations` 兼容别名。
 - `docs/` 中有些内容是设计蓝图。实现或修文档时，以当前代码、迁移和 `PROGRESS.md` 的真实状态为准，不要把未落地规划写成已实现能力。
 
+### ChatGPT 上游调试日志要求
+
+- 修改或排查 ChatGPT Web、Codex Responses、GPT Image、Grok Web 等上游链路时，必须记录可用于复盘的上游请求与响应信息，包括阶段、method、URL/path、HTTP 状态、耗时、模型、请求参数、选中的账号 ID、响应摘要、事件流关键片段和解析失败原因。
+- 上游接口返回 HTTP 2xx 但本地没有解析到资产或结果时，例如 `gpt image2 returned 0 image`，必须记录足够的脱敏响应内容或 SSE 事件摘要，用于判断是额度/账号限制、上游拒绝、schema 变化、空输出，还是本地 parser 漏解析。
+- 优先复用现有 `GenerationUpstreamLog`、`UpstreamLogEntry` 或同类结构化日志落库/输出，避免只在临时 `fmt.Println` 中打印；日志字段要稳定，便于后续按任务 ID、账号 ID、模型和 stage 检索。
+- 日志可以直接输出 ChatGPT 侧接口的请求/响应内容，但必须先脱敏并限制长度：不得输出 `Authorization`、`Cookie`、OAuth access/refresh/session token、API key、签名 URL 查询参数、JWT、AES key、DSN、密码、完整账号凭证、完整 base64 图片或 data URL。
+- 大体积 payload、图片输入/输出、SSE 全量事件和 HTML/JSON 响应必须截断或摘要化，保留结构、关键字段、错误码、错误消息、finish/status、asset 指针和前后若干片段即可。
+
 ## Frontend Coding Rules
 
 - 用户端和管理端独立维护：用户端 API client 在 `frontend/apps/user/src/lib/api.ts` 与 `services.ts`，管理端 API client 在 `frontend/apps/admin/src/lib/api.ts` 与 `services.ts`。

@@ -467,6 +467,8 @@ func upstreamSummaryFields(meta map[string]any) []zap.Field {
 		"content_type": {}, "response_proto": {},
 		"category": {}, "conversation_id": {}, "rejection_excerpt": {},
 		"response_dump_file": {}, "response_dump_error": {}, "response_sha256": {}, "response_excerpt": {},
+		"main_model": {}, "tool_model": {}, "size": {}, "quality": {}, "action": {}, "oauth_client": {},
+		"event_types": {}, "output_types": {}, "text_excerpt": {}, "error_message": {}, "error_type": {}, "error_code": {}, "response_status": {},
 	}
 	allowedBools := map[string]struct{}{
 		"proxy": {}, "challenge": {}, "has_token": {}, "has_proof_token": {}, "has_so_token": {}, "has_conduit": {},
@@ -475,17 +477,30 @@ func upstreamSummaryFields(meta map[string]any) []zap.Field {
 	allowedNumbers := map[string]struct{}{
 		"count": {}, "ref_count": {}, "poll_count": {}, "direct_urls": {}, "resolved_urls": {},
 		"asset_count": {}, "download_errors": {}, "file_ids": {}, "sediment_ids": {},
-		"response_bytes": {},
+		"response_bytes": {}, "account_id": {}, "image_quota_remaining": {}, "image_quota_total": {},
+		"event_count": {}, "image_candidates": {}, "partial_image_candidates": {},
 	}
 	fields := make([]zap.Field, 0, len(meta))
 	for k, v := range meta {
 		if _, ok := allowedStrings[k]; ok {
+			if vals, ok := v.([]string); ok && len(vals) > 0 {
+				fields = append(fields, zap.String(k, truncate(strings.Join(vals, ","), 500)))
+				continue
+			}
+			if vals, ok := v.([]any); ok && len(vals) > 0 {
+				parts := make([]string, 0, len(vals))
+				for _, val := range vals {
+					parts = append(parts, fmt.Sprint(val))
+				}
+				fields = append(fields, zap.String(k, truncate(strings.Join(parts, ","), 500)))
+				continue
+			}
 			if s, ok := v.(string); ok && s != "" {
 				limit := 160
 				if k == "response_dump_file" || k == "response_dump_error" {
 					limit = 500
 				}
-				if k == "response_excerpt" {
+				if k == "response_excerpt" || k == "text_excerpt" || k == "error_message" {
 					limit = 1000
 				}
 				fields = append(fields, zap.String(k, truncate(s, limit)))
@@ -841,7 +856,16 @@ func (s *GenerationService) pickAccountForTask(ctx context.Context, t *model.Gen
 		return s.pool.ReserveWhere(ctx, t.Provider, "round_robin", nil)
 	}
 	if accountRequiresCodexRoute(t, params) {
-		return s.pool.ReserveWhere(ctx, t.Provider, "round_robin", isCodexOAuthAccount)
+		acc, err := s.pool.ReserveWhere(ctx, t.Provider, "round_robin", func(acc *model.Account) bool {
+			return isCodexOAuthAccount(acc) && !knownZeroCodexImageQuota(acc)
+		})
+		if err == nil {
+			return acc, nil
+		}
+		if s.codexCandidatesKnownZero(ctx, t.Provider) {
+			return nil, errcode.NoAvailableAcc.WithMsg("暂无可用 Codex 图片账号：候选账号图片额度为 0")
+		}
+		return nil, err
 	}
 	return s.pool.ReserveWhere(ctx, t.Provider, "round_robin", func(acc *model.Account) bool {
 		if acc == nil {
@@ -873,6 +897,44 @@ func shouldUseGPTWebRoute(params map[string]any) bool {
 
 func isCodexOAuthAccount(acc *model.Account) bool {
 	return acc != nil && acc.Provider == model.ProviderGPT && acc.AuthType == model.AuthTypeOAuth && strings.EqualFold(accountOAuthClientID(acc), codexOAuthClientID)
+}
+
+func knownZeroCodexImageQuota(acc *model.Account) bool {
+	if !isCodexOAuthAccount(acc) {
+		return false
+	}
+	remaining, ok := codexImageQuotaRemaining(acc)
+	return ok && remaining <= 0
+}
+
+func codexImageQuotaRemaining(acc *model.Account) (int, bool) {
+	meta := accountOAuthMeta(acc)
+	return metaInt(meta, "image_quota_remaining")
+}
+
+func (s *GenerationService) codexCandidatesKnownZero(ctx context.Context, providerName string) bool {
+	if s == nil || s.pool == nil {
+		return false
+	}
+	bucket, err := s.pool.getBucket(ctx, providerName)
+	if err != nil || bucket == nil || len(bucket.items) == 0 {
+		return false
+	}
+	hasKnownZero := false
+	for _, acc := range bucket.items {
+		if !isCodexOAuthAccount(acc) {
+			continue
+		}
+		remaining, ok := codexImageQuotaRemaining(acc)
+		if !ok {
+			return false
+		}
+		if remaining > 0 {
+			return false
+		}
+		hasKnownZero = true
+	}
+	return hasKnownZero
 }
 
 func strParamAny(p map[string]any, key, def string) string {
@@ -1781,11 +1843,44 @@ func retryableProviderError(err error) bool {
 }
 
 func isTransientProviderPathError(provider string, err error) bool {
-	if err == nil || provider != model.ProviderGROK {
+	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "http 403") && isGrokRetryableForbiddenError(msg)
+	switch provider {
+	case model.ProviderGROK:
+		return strings.Contains(msg, "http 403") && isGrokRetryableForbiddenError(msg)
+	case model.ProviderGPT:
+		return isChatGPTWebLocalPathError(err) || isChatGPTCodexLocalPathError(err)
+	default:
+		return false
+	}
+}
+
+func isChatGPTWebLocalPathError(err error) bool {
+	if err == nil ||
+		isChatGPTWebChallengeError(err) ||
+		isChatGPTWebContentPolicyError(err) ||
+		isChatGPTWebImageLimitError(err) ||
+		isFatalOAuthRefreshError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "gpt image2 web wait:") ||
+		strings.Contains(msg, "gpt image2 web returned 0 image") ||
+		strings.Contains(msg, "gpt image2 web produced text instead of image")
+}
+
+func isChatGPTCodexLocalPathError(err error) bool {
+	if err == nil ||
+		isChatGPTWebImageLimitError(err) ||
+		isFatalOAuthRefreshError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "gpt image2 codex returned 0 image") ||
+		strings.Contains(msg, "gpt image2 codex returned text instead of image") ||
+		strings.Contains(msg, "gpt image2 codex error")
 }
 
 func isGrokRetryableForbiddenError(msg string) bool {
@@ -1846,6 +1941,8 @@ func isChatGPTWebImageLimitMessage(msg string) bool {
 	msg = strings.ReplaceAll(msg, "‘", "'")
 	msg = strings.ReplaceAll(msg, "can’t", "can't")
 	return strings.Contains(msg, provider.ErrorCodeChatGPTWebImageLimit) ||
+		strings.Contains(msg, provider.ErrorCodeChatGPTCodexImageLimit) ||
+		strings.Contains(msg, "gpt image2 codex image_limit") ||
 		strings.Contains(msg, "image_limit") ||
 		(strings.Contains(msg, "free plan limit") && strings.Contains(msg, "image generation")) ||
 		(strings.Contains(msg, "image generation requests") && strings.Contains(msg, "limit resets")) ||
@@ -1916,6 +2013,8 @@ func userFacingGenerationError(reason string) string {
 		return "ChatGPT 图片生成额度已用尽，请等待额度重置或更换账号后重试"
 	case isChatGPTWebChallengeMessage(msg):
 		return "ChatGPT Web 触发验证/风控，请在管理后台检查账号代理或切换 HTTP 协议后重试"
+	case strings.Contains(msg, "候选账号图片额度为 0"):
+		return "暂无可用 Codex 图片账号：候选账号图片额度为 0"
 	case strings.Contains(msg, "just a moment"), strings.Contains(msg, "cloudflare"):
 		return "GROK 触发了 Cloudflare 验证，请配置可用的 CF Cookie/代理后再试"
 	case strings.Contains(msg, "grok video http 429"), strings.Contains(msg, "too many requests"):
