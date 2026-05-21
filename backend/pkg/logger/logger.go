@@ -19,9 +19,10 @@ import (
 type ctxKey struct{}
 
 var (
-	base    *zap.Logger
-	once    sync.Once
-	initErr error
+	base      *zap.Logger
+	healthLog *zap.Logger
+	once      sync.Once
+	initErr   error
 )
 
 // Init 初始化全局 logger。
@@ -39,8 +40,9 @@ func doInit(c *config.Config) error {
 	}
 
 	cores := make([]zapcore.Core, 0, 2)
+	healthCores := make([]zapcore.Core, 0, 2)
 
-	enc := zapcore.NewJSONEncoder(zapcore.EncoderConfig{
+	encCfg := zapcore.EncoderConfig{
 		TimeKey:        "ts",
 		LevelKey:       "level",
 		NameKey:        "logger",
@@ -52,28 +54,28 @@ func doInit(c *config.Config) error {
 		EncodeTime:     zapcore.ISO8601TimeEncoder,
 		EncodeDuration: zapcore.MillisDurationEncoder,
 		EncodeCaller:   zapcore.ShortCallerEncoder,
-	})
+	}
 
 	if c.Logger.Console || c.IsDev() {
-		cores = append(cores, zapcore.NewCore(enc, zapcore.AddSync(os.Stdout), level))
+		cores = append(cores, zapcore.NewCore(zapcore.NewJSONEncoder(encCfg), zapcore.AddSync(os.Stdout), level))
+		healthCores = append(healthCores, zapcore.NewCore(zapcore.NewJSONEncoder(encCfg), zapcore.AddSync(os.Stdout), level))
 	}
 
 	if c.Logger.Dir != "" {
 		if err := os.MkdirAll(c.Logger.Dir, 0o755); err != nil {
 			return fmt.Errorf("mkdir log dir: %w", err)
 		}
-		writer := &lumberjack.Logger{
-			Filename:   filepath.Join(c.Logger.Dir, "app.log"),
-			MaxSize:    c.Logger.MaxSizeMB,
-			MaxAge:     c.Logger.MaxAgeDays,
-			LocalTime:  true,
-			Compress:   c.Logger.Compress,
-			MaxBackups: 30,
-		}
-		cores = append(cores, zapcore.NewCore(enc, zapcore.AddSync(writer), level))
+		cores = append(cores, zapcore.NewCore(zapcore.NewJSONEncoder(encCfg), zapcore.AddSync(rotatingWriter(c, "app.log")), level))
+		healthCores = append(healthCores, zapcore.NewCore(zapcore.NewJSONEncoder(encCfg), zapcore.AddSync(rotatingWriter(c, "health.log")), level))
 	}
 
 	base = zap.New(zapcore.NewTee(cores...),
+		zap.AddCaller(),
+		zap.AddCallerSkip(1),
+		zap.AddStacktrace(zap.ErrorLevel),
+		zap.Fields(zap.String("app", c.App.Name), zap.String("env", c.App.Env)),
+	)
+	healthLog = zap.New(zapcore.NewTee(healthCores...),
 		zap.AddCaller(),
 		zap.AddCallerSkip(1),
 		zap.AddStacktrace(zap.ErrorLevel),
@@ -83,12 +85,31 @@ func doInit(c *config.Config) error {
 	return nil
 }
 
+func rotatingWriter(c *config.Config, name string) *lumberjack.Logger {
+	return &lumberjack.Logger{
+		Filename:   filepath.Join(c.Logger.Dir, name),
+		MaxSize:    c.Logger.MaxSizeMB,
+		MaxAge:     c.Logger.MaxAgeDays,
+		LocalTime:  true,
+		Compress:   c.Logger.Compress,
+		MaxBackups: 30,
+	}
+}
+
 // L 返回全局 logger（未初始化时返回 NoOp）。
 func L() *zap.Logger {
 	if base == nil {
 		return zap.NewNop()
 	}
 	return base
+}
+
+// Health 返回健康检查 / 探活 / 心跳专用 logger。
+func Health() *zap.Logger {
+	if healthLog == nil {
+		return L()
+	}
+	return healthLog
 }
 
 // FromCtx 从 context 中取出携带 trace_id 等字段的 logger。
@@ -109,5 +130,8 @@ func Inject(ctx context.Context, fields ...zap.Field) context.Context {
 func Sync() {
 	if base != nil {
 		_ = base.Sync()
+	}
+	if healthLog != nil {
+		_ = healthLog.Sync()
 	}
 }

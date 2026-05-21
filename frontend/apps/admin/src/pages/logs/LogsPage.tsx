@@ -342,11 +342,13 @@ function UpstreamDialog({ task, onClose }: { task: AdminGenerationLogItem; onClo
 }
 
 function UpstreamRow({ row }: { row: AdminGenerationUpstreamLogItem }) {
+  const challenge = isChatGPTWebChallenge(row);
   return (
-    <section className="rounded-xl border border-border bg-surface-1 p-3">
+    <section className={`rounded-xl border p-3 ${challenge ? 'border-warning/40 bg-warning/10' : 'border-border bg-surface-1'}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="badge badge-outline">{row.stage}</span>
+          <span className={challenge ? 'badge badge-warning' : 'badge badge-outline'}>{row.stage}</span>
+          {challenge && <span className="badge badge-warning">ChatGPT Web 验证</span>}
           {row.method && <span className="text-small text-text-tertiary">{row.method}</span>}
           {row.status_code > 0 && <span className="text-small text-text-tertiary">HTTP {row.status_code}</span>}
           {row.duration_ms > 0 && <span className="text-small text-text-tertiary">{fmtDuration(row.duration_ms)}</span>}
@@ -354,6 +356,11 @@ function UpstreamRow({ row }: { row: AdminGenerationUpstreamLogItem }) {
         <span className="text-tiny text-text-tertiary">{fmtTime(row.created_at)}</span>
       </div>
       {row.url && <div className="mt-2 break-all text-tiny text-text-tertiary">{row.url}</div>}
+      {challenge && (
+        <div className="mt-3 rounded-lg border border-warning/30 bg-surface-1 px-3 py-2 text-small text-warning">
+          bootstrap 阶段被 ChatGPT Web 前置验证/风控拦截。优先检查账号代理、出站 HTTP 协议和响应头，而不是 accessToken。
+        </div>
+      )}
       <LogBlock title="请求" value={row.request_excerpt} />
       <LogBlock title="响应" value={row.response_excerpt} />
       <LogBlock title="错误" value={row.error} danger />
@@ -405,4 +412,24 @@ function prettyMeta(v?: string) {
   } catch {
     return v;
   }
+}
+
+function parseMeta(v?: string): Record<string, unknown> {
+  if (!v) return {};
+  try {
+    const parsed = JSON.parse(v);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+function isChatGPTWebChallenge(row: AdminGenerationUpstreamLogItem): boolean {
+  const meta = parseMeta(row.meta);
+  const text = `${row.error || ''}\n${row.response_excerpt || ''}`.toLowerCase();
+  return meta.category === 'chatgpt_web_challenge' ||
+    meta.challenge === true ||
+    text.includes('chatgpt_web_challenge') ||
+    text.includes('cf-mitigated') ||
+    text.includes('just a moment');
 }

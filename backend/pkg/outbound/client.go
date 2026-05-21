@@ -26,14 +26,18 @@ const (
 	ModeUTLS     = "utls"
 
 	ProfileChrome = "chrome"
+
+	HTTPVersion1 = "http1"
+	HTTPVersion2 = "http2"
 )
 
 // Options describes one outbound client.
 type Options struct {
-	ProxyURL string
-	Timeout  time.Duration
-	Mode     string
-	Profile  string
+	ProxyURL    string
+	Timeout     time.Duration
+	Mode        string
+	Profile     string
+	HTTPVersion string
 }
 
 // NewClient creates a client with a consistent proxy and TLS stack.
@@ -49,6 +53,7 @@ func NewClient(opt Options) (*http.Client, error) {
 	if profile == "" {
 		profile = ProfileChrome
 	}
+	httpVersion := normalizeHTTPVersion(opt.HTTPVersion)
 
 	pu, err := proxyx.Parse(opt.ProxyURL)
 	if err != nil {
@@ -62,18 +67,20 @@ func NewClient(opt Options) (*http.Client, error) {
 	}
 	return &http.Client{
 		Transport: &utlsTransport{
-			proxyURL: pu,
-			profile:  profile,
-			timeout:  opt.Timeout,
+			proxyURL:    pu,
+			profile:     profile,
+			timeout:     opt.Timeout,
+			httpVersion: httpVersion,
 		},
 		Timeout: opt.Timeout,
 	}, nil
 }
 
 type utlsTransport struct {
-	proxyURL *url.URL
-	profile  string
-	timeout  time.Duration
+	proxyURL    *url.URL
+	profile     string
+	timeout     time.Duration
+	httpVersion string
 }
 
 func (t *utlsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -100,7 +107,7 @@ func (t *utlsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		ServerName:         serverName,
 		InsecureSkipVerify: true, //nolint:gosec // Commercial proxies may MITM CONNECT targets.
 		MinVersion:         tls.VersionTLS12,
-		NextProtos:         []string{"h2", "http/1.1"},
+		NextProtos:         t.nextProtos(),
 	}, t.clientHelloID())
 	if err := tlsConn.HandshakeContext(req.Context()); err != nil {
 		return nil, fmt.Errorf("tls handshake to %s failed: %w", req.URL.Host, err)
@@ -232,6 +239,22 @@ func (t *utlsTransport) clientHelloID() utls.ClientHelloID {
 		return utls.HelloChrome_133
 	default:
 		return utls.HelloChrome_133
+	}
+}
+
+func (t *utlsTransport) nextProtos() []string {
+	if normalizeHTTPVersion(t.httpVersion) == HTTPVersion1 {
+		return []string{"http/1.1"}
+	}
+	return []string{"h2", "http/1.1"}
+}
+
+func normalizeHTTPVersion(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case HTTPVersion1:
+		return HTTPVersion1
+	default:
+		return HTTPVersion2
 	}
 }
 

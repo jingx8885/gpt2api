@@ -64,7 +64,7 @@ func main() {
 			ShutdownTimeout: deps.Cfg.Server.ShutdownTimeout,
 			HealthCheckFunc: func(err error) {
 				if err != nil {
-					logger.L().Warn("asynq health", zap.Error(err))
+					logger.Health().Warn("asynq health", zap.Error(err))
 				}
 			},
 		},
@@ -74,7 +74,7 @@ func main() {
 
 	// TODO Sprint 5+: 注册具体任务 handler
 	mux.HandleFunc(TaskPoolHealth, func(ctx context.Context, t *asynq.Task) error {
-		logger.FromCtx(ctx).Info("pool health tick", zap.String("task", t.Type()))
+		logger.Health().Info("pool health tick", zap.String("task", t.Type()))
 		return nil
 	})
 

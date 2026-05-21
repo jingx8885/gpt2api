@@ -36,6 +36,7 @@ x-backend-env: &backend-env
   KLEIN_GROK_BASE: https://api.x.ai
   KLEIN_GPT_BASE_URL: https://api.openai.com
   KLEIN_GROK_BASE_URL: https://api.x.ai
+  KLEIN_GROK_CHAT_TEMPORARY: 'true'
   KLEIN_LOG_LEVEL: info
   KLEIN_LOG_DIR: /app/logs
   KLEIN_CORS_ORIGINS: http://localhost:17080,http://localhost:17088,http://127.0.0.1:17080,http://127.0.0.1:17088
@@ -103,7 +104,7 @@ services:
     ports:
       - "127.0.0.1:17180:17180"
     volumes:
-      - klein-logs:/app/logs
+      - ${KLEIN_LOG_HOST_DIR:-../log/backend}:/app/logs
     depends_on:
       mysql: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -121,7 +122,7 @@ services:
     ports:
       - "127.0.0.1:17188:17188"
     volumes:
-      - klein-logs:/app/logs
+      - ${KLEIN_LOG_HOST_DIR:-../log/backend}:/app/logs
     depends_on:
       api: { condition: service_started }
     networks: [klein-dev]
@@ -138,7 +139,7 @@ services:
     ports:
       - "127.0.0.1:17200:17200"
     volumes:
-      - klein-logs:/app/logs
+      - ${KLEIN_LOG_HOST_DIR:-../log/backend}:/app/logs
     depends_on:
       api: { condition: service_started }
     networks: [klein-dev]
@@ -153,7 +154,7 @@ services:
       <<: *backend-env
       KLEIN_NODE_ID: '4'
     volumes:
-      - klein-logs:/app/logs
+      - ${KLEIN_LOG_HOST_DIR:-../log/backend}:/app/logs
     depends_on:
       mysql: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -193,7 +194,6 @@ services:
 volumes:
   klein-mysql-dev-data:
   klein-redis-dev-data:
-  klein-logs:
 
 networks:
   klein-dev:

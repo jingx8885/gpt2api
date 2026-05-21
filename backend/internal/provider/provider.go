@@ -19,6 +19,21 @@ const (
 	KindVideo Kind = "video"
 )
 
+const (
+	// ErrorCodeChatGPTWebChallenge marks ChatGPT Web bootstrap requests that
+	// reached chatgpt.com but were stopped by a verification/challenge page.
+	ErrorCodeChatGPTWebChallenge = "chatgpt_web_challenge"
+	// ErrorCodeChatGPTWebContentPolicy marks ChatGPT Web image requests that
+	// completed with an upstream content-policy refusal instead of an image.
+	ErrorCodeChatGPTWebContentPolicy = "chatgpt_web_content_policy"
+	// ErrorCodeChatGPTWebImageLimit marks ChatGPT Web image requests stopped by
+	// account-level image generation quota limits.
+	ErrorCodeChatGPTWebImageLimit = "chatgpt_web_image_limit"
+	// ErrorCodeChatGPTCodexImageLimit marks ChatGPT Codex image requests stopped
+	// by account-level image generation quota limits.
+	ErrorCodeChatGPTCodexImageLimit = "chatgpt_codex_image_limit"
+)
+
 // Mode 生成模式。
 type Mode string
 
@@ -47,6 +62,8 @@ type Request struct {
 	// BaseURL 优先级：account.base_url > provider 默认。
 	BaseURL  string
 	ProxyURL string
+	// WebHTTPVersion controls the ChatGPT Web image path only: "http2" or "http1".
+	WebHTTPVersion string
 	// UpstreamLog records provider stage diagnostics for admin troubleshooting.
 	UpstreamLog UpstreamLogger
 }

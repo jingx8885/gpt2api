@@ -13,6 +13,7 @@ interface FormState {
   retry_timeout_seconds: number;
   tolerance_circuit_failures: number;
   tolerance_circuit_cooldown_seconds: number;
+  gpt_web_http_version: 'http2' | 'http1';
   proxy_global_enabled: boolean;
   proxy_selection_mode: 'fixed' | 'random';
   proxy_global_id: number;
@@ -44,6 +45,7 @@ const DEFAULT_FORM: FormState = {
   retry_timeout_seconds: 300,
   tolerance_circuit_failures: 3,
   tolerance_circuit_cooldown_seconds: 300,
+  gpt_web_http_version: 'http2',
   proxy_global_enabled: false,
   proxy_selection_mode: 'fixed',
   proxy_global_id: 0,
@@ -84,6 +86,7 @@ function fromSettings(s: SystemSettings | undefined): FormState {
     retry_timeout_seconds: asNum(s['retry.timeout_seconds'], 300),
     tolerance_circuit_failures: asNum(s['tolerance.circuit_failures'], 3),
     tolerance_circuit_cooldown_seconds: asNum(s['tolerance.circuit_cooldown_seconds'], 300),
+    gpt_web_http_version: asStr(s['gpt.web.http_version'], 'http2') === 'http1' ? 'http1' : 'http2',
     proxy_global_enabled: asBool(s['proxy.global_enabled']),
     proxy_selection_mode: asStr(s['proxy.selection_mode'], 'fixed') === 'random' ? 'random' : 'fixed',
     proxy_global_id: asNum(s['proxy.global_id'], 0),
@@ -117,6 +120,7 @@ function toPayload(f: FormState): Partial<SystemSettings> {
     'retry.timeout_seconds': Number(f.retry_timeout_seconds) || 0,
     'tolerance.circuit_failures': Number(f.tolerance_circuit_failures) || 0,
     'tolerance.circuit_cooldown_seconds': Number(f.tolerance_circuit_cooldown_seconds) || 0,
+    'gpt.web.http_version': f.gpt_web_http_version,
     'proxy.global_enabled': f.proxy_global_enabled,
     'proxy.selection_mode': f.proxy_selection_mode,
     'proxy.global_id': Number(f.proxy_global_id) || 0,
@@ -214,6 +218,16 @@ export default function ConfigPage() {
             <NumberField label="请求超时（秒）" value={form.retry_timeout_seconds} min={30} onChange={(v) => set('retry_timeout_seconds', v)} />
             <NumberField label="熔断失败次数" value={form.tolerance_circuit_failures} min={1} onChange={(v) => set('tolerance_circuit_failures', v)} />
             <NumberField label="熔断冷却时间（秒）" value={form.tolerance_circuit_cooldown_seconds} min={30} onChange={(v) => set('tolerance_circuit_cooldown_seconds', v)} />
+            <Field label="ChatGPT Web 出站协议">
+              <select
+                className="select"
+                value={form.gpt_web_http_version}
+                onChange={(e) => set('gpt_web_http_version', e.target.value === 'http1' ? 'http1' : 'http2')}
+              >
+                <option value="http2">HTTP/2（默认）</option>
+                <option value="http1">HTTP/1.1（ChatGPT Web 兼容）</option>
+              </select>
+            </Field>
           </Section>
 
           <Section icon={<Database size={18} />} title="刷新与存储" desc="控制 OAuth 刷新窗口、全局代理和生成历史保留周期。">

@@ -1,0 +1,40 @@
+# =====================================================
+# KleinAI · 一键本地启动覆盖配置
+#
+# 与 docker-compose.yml 叠加使用：
+#   docker compose --env-file ./env/.env.local \
+#     -f docker-compose.yml -f docker-compose.start.yml up -d --build
+#
+# 目的：
+#   - 本地启动走 HTTP，不依赖生产 TLS 证书。
+#   - 保留真实生产 compose/nginx 配置不变。
+# =====================================================
+
+services:
+  chatgpt-refresh-token:
+    image: kleinai/backend:latest
+    container_name: klein-chatgpt-refresh-token
+    restart: always
+    command:
+      - /app/chatgpt-refresh-token
+      - --serve
+      - --listen
+      - 0.0.0.0:1455
+      - --output-dir
+      - /host-desktop
+      - --display-output-dir
+      - ${HOME}/Desktop
+    ports:
+      - "127.0.0.1:1455:1455"
+    volumes:
+      - "${HOME}/Desktop:/host-desktop"
+    networks: [klein]
+
+  api:
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:17180/healthz >/dev/null || exit 1"]
+
+  nginx:
+    volumes:
+      - ./nginx-start:/etc/nginx/conf.d:ro
+      - ${KLEIN_NGINX_LOG_HOST_DIR:-../log/nginx}:/var/log/nginx
