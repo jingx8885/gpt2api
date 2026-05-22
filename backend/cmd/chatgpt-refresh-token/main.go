@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kleinai/backend/pkg/proxyx"
 )
 
 const (
@@ -46,6 +48,10 @@ const (
 
 var detectEgress = detectEgressInfo
 
+var newOAuthHTTPClient = buildOAuthHTTPClient
+
+var exchangeCodeFunc = exchangeCode
+
 type callbackResult struct {
 	Code string
 	Err  error
@@ -54,6 +60,7 @@ type callbackResult struct {
 type oauthFlow struct {
 	Verifier  string
 	CreatedAt time.Time
+	ProxyURL  string
 }
 
 type tokenResponse struct {
@@ -261,11 +268,17 @@ func (s *oauthServer) home(w http.ResponseWriter, r *http.Request) {
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 920px; margin: 48px auto; padding: 0 20px 40px; line-height: 1.5; color: var(--ink); }
     h1 { margin: 0 0 8px; font-size: 28px; }
     p { color: var(--muted); }
-    .choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 24px; }
+    .choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 24px; align-items: stretch; }
     .choice { border: 1px solid var(--border); border-radius: 8px; padding: 18px; background: #fff; text-decoration: none; color: inherit; }
     .choice:hover { border-color: var(--accent); box-shadow: 0 6px 20px rgba(9, 105, 218, .08); }
     .choice strong { display: block; margin-bottom: 8px; font-size: 18px; }
     .choice span { display: block; color: var(--muted); }
+    .oauth-form { margin: 0; }
+    .field { display: block; margin-top: 14px; font-size: 13px; font-weight: 600; color: var(--ink); }
+    input { width: 100%; box-sizing: border-box; margin-top: 6px; border: 1px solid var(--border); border-radius: 6px; padding: 9px 10px; font: 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    small { display: block; margin-top: 6px; color: var(--muted); }
+    button { margin-top: 14px; border: 1px solid var(--accent); border-radius: 6px; padding: 9px 12px; color: #fff; background: var(--accent); font: inherit; font-weight: 600; cursor: pointer; }
+    button:hover { background: #0757b6; }
     code { background: #eff2f5; padding: 2px 5px; border-radius: 4px; }
     @media (max-width: 760px) { .choices { grid-template-columns: 1fr; } }
   </style>
@@ -274,10 +287,14 @@ func (s *oauthServer) home(w http.ResponseWriter, r *http.Request) {
   <h1>gpt2api Credential Helper / 凭证助手</h1>
   <p>请选择要使用的本地凭证获取流程。除 OAuth 流程会明确保存 token JSON 文件外，敏感内容只在这个本地浏览器页面中展示。</p>
   <div class="choices">
-    <a class="choice" href="/auth/start">
+    <form class="choice oauth-form" method="post" action="/auth/start" autocomplete="off">
       <strong>ChatGPT / Codex OAuth</strong>
       <span>启动 OpenAI Codex OAuth 授权流程，并把回调 code 兑换成 <code>access_token</code> 和 <code>refresh_token</code>。</span>
-    </a>
+      <label class="field" for="oauth-proxy-url">Proxy URL (optional)</label>
+      <input id="oauth-proxy-url" name="proxy_url" type="text" inputmode="url" spellcheck="false" autocapitalize="none" placeholder="http://user:pass@host:port">
+      <small>只用于本地 helper 服务端 token exchange 和出口探测；浏览器登录页仍走浏览器自身网络。</small>
+      <button type="submit">Start OAuth Authorization</button>
+    </form>
     <a class="choice" href="/grok">
       <strong>Grok Token / Grok 令牌</strong>
       <span>从已登录 Grok 的浏览器 Profile 读取或解析 <code>sso</code> / <code>sso-rw</code> Cookie，用于填写后台账号表单。</span>
@@ -837,6 +854,25 @@ func shortGrokTokenName(token string) string {
 }
 
 func (s *oauthServer) start(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	proxyURL := ""
+	if r.Method == http.MethodPost {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "parse form failed", http.StatusBadRequest)
+			return
+		}
+		proxyURL = strings.TrimSpace(r.Form.Get("proxy_url"))
+		if err := validateOAuthProxyURL(proxyURL); err != nil {
+			renderProxyConfigError(w, proxyURL)
+			return
+		}
+	}
+
 	state, err := randomHex(16)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -850,7 +886,7 @@ func (s *oauthServer) start(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.dropExpiredFlowsLocked(time.Now())
-	s.flows[state] = oauthFlow{Verifier: verifier, CreatedAt: time.Now()}
+	s.flows[state] = oauthFlow{Verifier: verifier, CreatedAt: time.Now(), ProxyURL: proxyURL}
 	s.mu.Unlock()
 
 	authorizeURL, err := buildAuthorizeURL(state, challenge, s.redirectURI)
@@ -887,13 +923,26 @@ func (s *oauthServer) callback(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	token, err := exchangeCode(ctx, code, flow.Verifier, s.redirectURI, s.client)
+	client := s.client
+	if strings.TrimSpace(flow.ProxyURL) != "" {
+		var err error
+		client, err = newOAuthHTTPClient(flow.ProxyURL, 20*time.Second)
+		if err != nil {
+			renderProxyConfigError(w, flow.ProxyURL)
+			return
+		}
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+
+	token, err := exchangeCodeFunc(ctx, code, flow.Verifier, s.redirectURI, client)
 	if err != nil {
-		renderTokenExchangeError(w, r.Context(), s.client, err)
+		renderTokenExchangeError(w, r.Context(), client, err)
 		return
 	}
 	if strings.TrimSpace(token.RefreshToken) == "" {
-		renderOAuthDebugPage(w, r.Context(), s.client, http.StatusBadGateway, "Token response missing refresh_token / 响应缺少 refresh_token", "Token endpoint 返回了 access_token，但没有授予 offline access，因此没有 refresh_token。", "", token, map[string]any{
+		renderOAuthDebugPage(w, r.Context(), client, http.StatusBadGateway, "Token response missing refresh_token / 响应缺少 refresh_token", "Token endpoint 返回了 access_token，但没有授予 offline access，因此没有 refresh_token。", "", token, map[string]any{
 			"ok":      false,
 			"message": "token endpoint did not return refresh_token; offline access was not granted",
 		})
@@ -908,7 +957,7 @@ func (s *oauthServer) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	visiblePath := visibleOutputPath(s.outputDir, s.displayOutputDir, savePath)
 
-	renderTokenSaved(w, r.Context(), s.client, visiblePath, token)
+	renderTokenSaved(w, r.Context(), client, visiblePath, token)
 }
 
 func renderTokenSaved(w http.ResponseWriter, ctx context.Context, client *http.Client, visiblePath string, token *tokenResponse) {
@@ -1354,6 +1403,76 @@ func unsupportedRegionAlert(show bool) string {
 		return ""
 	}
 	return `<div class="alert">OpenAI token endpoint 返回 <code>unsupported_country_region_territory</code>。这表示 helper/backend 当前出口国家或地区不支持本次 OAuth token exchange。请给 helper 或 gpt2api 后端配置可用地区代理，然后重新发起 OAuth 流程。</div>`
+}
+
+func validateOAuthProxyURL(raw string) error {
+	_, err := parseOAuthProxyURL(raw)
+	return err
+}
+
+func buildOAuthHTTPClient(rawProxyURL string, timeout time.Duration) (*http.Client, error) {
+	proxyURL, err := parseOAuthProxyURL(rawProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL == nil {
+		if timeout <= 0 {
+			timeout = 20 * time.Second
+		}
+		return &http.Client{Timeout: timeout}, nil
+	}
+	return proxyx.BuildClient(proxyURL, timeout)
+}
+
+func parseOAuthProxyURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	proxyURL, err := proxyx.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL != nil && strings.TrimSpace(proxyURL.Port()) == "" {
+		return nil, fmt.Errorf("%w: missing port", proxyx.ErrInvalidProxy)
+	}
+	return proxyURL, nil
+}
+
+func renderProxyConfigError(w http.ResponseWriter, rawProxyURL string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = fmt.Fprintf(w, `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Proxy URL invalid / 代理配置无效</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 760px; margin: 48px auto; padding: 0 20px; line-height: 1.5; color: #24292f; }
+    p { color: #57606a; }
+    code { background: #eff2f5; padding: 2px 5px; border-radius: 4px; }
+    a { color: #0969da; }
+  </style>
+</head>
+<body>
+  <h1>Proxy URL invalid / 代理配置无效</h1>
+  <p>请填写完整的代理 URL，例如 <code>http://user:pass@host:port</code>、<code>https://user:pass@host:port</code>、<code>socks5://user:pass@host:port</code> 或 <code>socks5h://user:pass@host:port</code>。</p>
+  <p>当前值：<code>%s</code></p>
+  <p><a href="/">返回 1455 凭证助手首页</a></p>
+</body>
+</html>`, html.EscapeString(safeProxyURLSummary(rawProxyURL)))
+}
+
+func safeProxyURLSummary(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "-"
+	}
+	proxyURL, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(proxyURL.Scheme) == "" || strings.TrimSpace(proxyURL.Host) == "" {
+		return "proxy URL"
+	}
+	return strings.ToLower(proxyURL.Scheme) + "://" + proxyURL.Host
 }
 
 func exchangeSection(exchangeJSON string) string {

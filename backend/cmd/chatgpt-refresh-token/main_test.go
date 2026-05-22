@@ -9,8 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExchangeCodeAtObjectError(t *testing.T) {
@@ -192,12 +194,161 @@ func TestHomeShowsCredentialChoices(t *testing.T) {
 		"gpt2api Credential Helper",
 		"ChatGPT / Codex OAuth",
 		"Grok Token",
-		`href="/auth/start"`,
+		`method="post"`,
+		`action="/auth/start"`,
+		`name="proxy_url"`,
+		`Proxy URL (optional)`,
 		`href="/grok"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected home page to contain %q, got %s", want, body)
 		}
+	}
+}
+
+func TestStartGetKeepsDirectOAuthFlow(t *testing.T) {
+	server := &oauthServer{
+		redirectURI: codexOAuthRedirectURI,
+		flows:       map[string]oauthFlow{},
+	}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, startPath, nil)
+
+	server.start(rr, req)
+
+	if rr.Code != http.StatusFound {
+		t.Fatalf("expected redirect, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	state := redirectedState(t, rr)
+	flow, ok := server.flows[state]
+	if !ok {
+		t.Fatalf("expected flow for state %q", state)
+	}
+	if flow.ProxyURL != "" {
+		t.Fatalf("expected direct flow proxy to be empty, got %q", flow.ProxyURL)
+	}
+}
+
+func TestStartPostWithProxyCreatesFlowAndRedirects(t *testing.T) {
+	proxyURL := "http://user:secret@127.0.0.1:8080"
+	server := &oauthServer{
+		redirectURI: codexOAuthRedirectURI,
+		flows:       map[string]oauthFlow{},
+	}
+	form := url.Values{"proxy_url": {proxyURL}}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, startPath, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	server.start(rr, req)
+
+	if rr.Code != http.StatusFound {
+		t.Fatalf("expected redirect, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	state := redirectedState(t, rr)
+	flow, ok := server.flows[state]
+	if !ok {
+		t.Fatalf("expected flow for state %q", state)
+	}
+	if flow.ProxyURL != proxyURL {
+		t.Fatalf("expected flow proxy %q, got %q", proxyURL, flow.ProxyURL)
+	}
+}
+
+func TestStartPostWithInvalidProxyDoesNotEchoPassword(t *testing.T) {
+	secret := "super-secret-password"
+	proxyURL := "ftp://user:" + secret + "@example.com:21"
+	server := &oauthServer{
+		redirectURI: codexOAuthRedirectURI,
+		flows:       map[string]oauthFlow{},
+	}
+	form := url.Values{"proxy_url": {proxyURL}}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, startPath, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	server.start(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", rr.Code)
+	}
+	body := rr.Body.String()
+	if strings.Contains(body, secret) {
+		t.Fatalf("proxy password leaked in response: %s", body)
+	}
+	if !strings.Contains(body, "ftp://example.com:21") {
+		t.Fatalf("expected sanitized proxy summary, got %s", body)
+	}
+	if len(server.flows) != 0 {
+		t.Fatalf("invalid proxy should not create flow, got %#v", server.flows)
+	}
+}
+
+func TestCallbackUsesFlowProxyClient(t *testing.T) {
+	proxyURL := "http://user:secret@127.0.0.1:8080"
+	oldExchangeCode := exchangeCodeFunc
+	oldDetectEgress := detectEgress
+	exchangeCalled := false
+	detectCalled := false
+	exchangeCodeFunc = func(ctx context.Context, code string, verifier string, redirectURI string, client *http.Client) (*tokenResponse, error) {
+		exchangeCalled = true
+		assertClientUsesHTTPProxy(t, client, proxyURL)
+		return &tokenResponse{
+			AccessToken: testJWT(t, map[string]any{
+				"client_id":  "app_test",
+				"session_id": "authsess_test",
+				"scp":        []string{"openid", "offline_access"},
+				"exp":        float64(1780000000),
+			}),
+			RefreshToken: "refresh-token",
+			TokenType:    "Bearer",
+			ExpiresIn:    3600,
+		}, nil
+	}
+	detectEgress = func(ctx context.Context, client *http.Client) localEnvironmentInfo {
+		detectCalled = true
+		assertClientUsesHTTPProxy(t, client, proxyURL)
+		return localEnvironmentInfo{
+			OK:         true,
+			ProbeURL:   "https://example.test/ip",
+			IP:         "203.0.113.10",
+			Country:    "US",
+			DetectedAt: "2026-05-22T00:00:00Z",
+		}
+	}
+	t.Cleanup(func() {
+		exchangeCodeFunc = oldExchangeCode
+		detectEgress = oldDetectEgress
+	})
+
+	server := &oauthServer{
+		redirectURI: codexOAuthRedirectURI,
+		outputDir:   t.TempDir(),
+		client:      &http.Client{Timeout: 20 * time.Second},
+		flows: map[string]oauthFlow{
+			"state-test": {
+				Verifier:  "verifier",
+				CreatedAt: time.Now(),
+				ProxyURL:  proxyURL,
+			},
+		},
+	}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, callbackPath+"?code=code-test&state=state-test", nil)
+
+	server.callback(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	if !exchangeCalled {
+		t.Fatal("expected token exchange to be called")
+	}
+	if !detectCalled {
+		t.Fatal("expected egress detection to be called")
+	}
+	if _, ok := server.flows["state-test"]; ok {
+		t.Fatal("expected callback to delete consumed flow")
 	}
 }
 
@@ -416,6 +567,54 @@ func newTokenEndpointTestServer(t *testing.T, status int, body string) *httptest
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	}))
+}
+
+func redirectedState(t *testing.T, rr *httptest.ResponseRecorder) string {
+	t.Helper()
+	location := rr.Header().Get("Location")
+	if location == "" {
+		t.Fatal("expected redirect Location header")
+	}
+	redirectURL, err := url.Parse(location)
+	if err != nil {
+		t.Fatalf("parse redirect URL: %v", err)
+	}
+	if redirectURL.Host != "auth.openai.com" {
+		t.Fatalf("expected auth.openai.com redirect, got %s", location)
+	}
+	state := strings.TrimSpace(redirectURL.Query().Get("state"))
+	if state == "" {
+		t.Fatalf("expected state query in redirect, got %s", location)
+	}
+	return state
+}
+
+func assertClientUsesHTTPProxy(t *testing.T, client *http.Client, want string) {
+	t.Helper()
+	if client == nil || client.Transport == nil {
+		t.Fatalf("expected client with transport, got %#v", client)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", client.Transport)
+	}
+	if tr.Proxy == nil {
+		t.Fatal("expected HTTP proxy function")
+	}
+	targetURL, err := url.Parse("https://auth.openai.com/oauth/token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := tr.Proxy(&http.Request{URL: targetURL})
+	if err != nil {
+		t.Fatalf("resolve proxy: %v", err)
+	}
+	if got == nil {
+		t.Fatal("expected proxy URL, got nil")
+	}
+	if got.String() != want {
+		t.Fatalf("expected proxy %q, got %q", want, got.String())
+	}
 }
 
 func testJWT(t *testing.T, claims map[string]any) string {
